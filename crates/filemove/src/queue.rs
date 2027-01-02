@@ -772,7 +772,7 @@ impl Shared {
         if let Ok(job) = this.lock().job(run.id) {
             run.earlier.clone_from(&job.earlier);
         }
-        let cleanup = clean_up_after_crash(&run.interrupted);
+        let cleanup = clean_up_after_crash(&run.interrupted, &this.locks.usage_check());
         this.note_moved(run.id, run.job.operation, &run.files, &mut run.earlier, &cleanup.moved);
         let run = &run;
         let job = Self::settle_names(this, run);
@@ -1021,7 +1021,7 @@ mod test_job_queue {
 
     use cli_tools_common::test_support::TempTree;
     use cli_tools_common::{PathChange, physical_drive};
-    use cli_tools_db::locks::ActiveLockStore;
+    use cli_tools_db::locks::{AcquireOutcome, ActiveLockStore};
 
     use super::*;
     use crate::drives::DriveType;
@@ -1601,6 +1601,25 @@ mod test_job_queue {
             setup.wait_for("removed", <[_]>::is_empty);
             assert_eq!(setup.restart().queue.jobs(), []);
         }
+    }
+
+    #[test]
+    fn a_crashed_job_leaves_a_copy_that_is_locked() {
+        let (setup, id) = crashed(JobState::Paused, false);
+        let other = ActiveLockStore::open_at(setup.tree.join("journal.redb"), "other").unwrap();
+        let target = setup.tree.join("to/a/3.txt");
+        let AcquireOutcome::Acquired(_guard) = other.try_acquire(&[target], "copy").unwrap() else {
+            unreachable!("nothing else holds the file");
+        };
+
+        setup.queue.command(id, JobCommand::Resume).unwrap();
+        setup.wait_for_state(id, JobState::Finished);
+
+        assert!(setup.tree.exists("to/a/3.txt.copy-tmp"));
+        let problems = setup.queue.problem_files(id).unwrap();
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert_eq!(problems[0].source, setup.tree.join("a/3.txt"));
+        assert!(setup.tree.exists("a/3.txt"));
     }
 
     #[test]

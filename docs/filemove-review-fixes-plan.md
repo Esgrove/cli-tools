@@ -164,7 +164,7 @@ which holds for the cleanup threads of stopped and removed jobs and not for the 
   Result on macOS: reproduced. The cleanup lists `to/clip.mkv.copy-tmp` as removed while its `StagedCopy` is alive.
   When the delete cannot be reproduced, drop the finding and write the reason into this file instead of fixing.
 
-- [ ] **3.2** `filemove: keep staged copies of files that are locked`
+- [x] **3.2** `filemove: keep staged copies of files that are locked`
 
   Give `clean_up_after_crash` a second parameter, `is_in_use: &dyn Fn(&Path) -> bool`,
   and skip an entry when it answers true for the target that the entry belongs to.
@@ -180,6 +180,8 @@ which holds for the cleanup threads of stopped and removed jobs and not for the 
   A failing lock database counts as in use.
   Both callers, `Shared::run` and the thread in `Shared::clean_up`, pass a closure over `self.locks`.
   Read the live locks once per cleanup, not once per entry.
+  As built, `JobLocks::usage_check` returns that closure and reads the locks at its first call, instead of `is_locked`.
+  The cleanup asks only after it listed every directory, so a copy staged before the listing is always covered.
 
   Tests: the case of 3.1 with a closure that answers true keeps the copy, and with false removes it as before.
   One queue test with a real lock store: a second store handle locks the target, the continued job starts,

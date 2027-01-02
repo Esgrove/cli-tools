@@ -2,12 +2,14 @@
 //!
 //! A job that continues cleans up by itself before it starts.
 //! One that is stopped or removed instead is cleaned up on a thread of its own, since a share can take long to answer.
-//! Runs on the same drives wait for it, so it never finds the copies of a new run.
+//! Runs on the same drives wait for it, so it never finds the copies of a run that starts later.
+//! The copies of jobs that already run, here or in another process, are protected by the locks on their targets,
+//! which every cleanup asks for before it removes a copy.
 
 use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fs;
-use std::panic::catch_unwind;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, PoisonError};
 use std::thread;
@@ -133,7 +135,10 @@ impl Shared {
         let shared = Arc::clone(this);
         thread::spawn(move || {
             // A panic must not leave the cleanup pending, since runs wait for it.
-            let cleanup = catch_unwind(|| clean_up_after_crash(&files)).unwrap_or_default();
+            let cleanup = catch_unwind(AssertUnwindSafe(|| {
+                clean_up_after_crash(&files, &shared.locks.usage_check())
+            }))
+            .unwrap_or_default();
             shared.finish_cleanup(id, &cleanup);
         });
     }

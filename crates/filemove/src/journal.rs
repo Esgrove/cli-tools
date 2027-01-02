@@ -95,6 +95,16 @@ struct NamedFile<'a> {
     file: &'a InterruptedFile,
 }
 
+/// A temporary copy whose name fits interrupted files.
+struct StagedLeftover<'a> {
+    /// Path of the copy.
+    path: PathBuf,
+    /// The targets that its own name can stand for.
+    own_targets: Vec<PathBuf>,
+    /// The interrupted files whose targets its name fits.
+    files: Vec<&'a InterruptedFile>,
+}
+
 /// The stored form of a job.
 #[derive(Debug, Serialize, Deserialize)]
 struct StoredJob {
@@ -352,38 +362,63 @@ impl FileRecorder for JournalRecorder {
     }
 }
 
+impl StagedLeftover<'_> {
+    /// Every target that a transfer which owns the copy can have locked.
+    fn targets(&self) -> impl Iterator<Item = &Path> {
+        let interrupted = self.files.iter().map(|file| file.target.as_path());
+        self.own_targets.iter().map(PathBuf::as_path).chain(interrupted)
+    }
+}
+
 /// Clean up after files whose transfer ended in a crash.
 ///
 /// A source that was about to be removed goes back to its place, so the next run can compare it with its copy.
 /// Copies that were not published are deleted, but only while their source still exists.
 /// A power loss can take back the last changes of one drive and not those of the other,
 /// so the copy of a source that is gone may be the only one left.
+///
+/// A copy may also belong to a transfer that is running now, so `is_in_use` is asked for every target it can have.
+/// It is asked only after all directories were read.
+/// A transfer locks its target before it stages a copy, so the locks at that time cover every copy that was found.
 #[must_use]
-pub fn clean_up_after_crash(files: &[InterruptedFile]) -> CrashCleanup {
+pub fn clean_up_after_crash(files: &[InterruptedFile], is_in_use: &dyn Fn(&Path) -> bool) -> CrashCleanup {
     restore_sources(files);
-    let mut cleanup = CrashCleanup::default();
-    let mut unpublished = HashSet::new();
+    let mut copies = Vec::new();
     for (directory, files) in by_directory(files, |file| &file.target) {
         for entry in entries_of(directory) {
             let name = entry.file_name();
-            let copied: Vec<&NamedFile<'_>> = files
-                .iter()
-                .filter(|named| name.to_str().is_some_and(|name| is_staged_copy_of(name, named.name)))
-                .collect();
-            if copied.is_empty() {
+            let Some(name) = name.to_str() else {
                 continue;
-            }
-            if copied
+            };
+            let files: Vec<&InterruptedFile> = files
                 .iter()
-                .all(|named| fs::symlink_metadata(&named.file.source).is_ok())
-            {
-                if fs::remove_file(entry.path()).is_ok() {
-                    cleanup.removed.push(entry.path());
-                }
-            } else {
-                cleanup.kept.push(entry.path());
-                unpublished.extend(copied.iter().map(|named| &named.file.source));
+                .filter(|named| is_staged_copy_of(name, named.name))
+                .map(|named| named.file)
+                .collect();
+            if !files.is_empty() {
+                let own_targets = staged_target_names(name).map(|name| directory.join(name)).collect();
+                copies.push(StagedLeftover {
+                    path: entry.path(),
+                    own_targets,
+                    files,
+                });
             }
+        }
+    }
+
+    let mut cleanup = CrashCleanup::default();
+    let mut unpublished = HashSet::new();
+    for copy in copies {
+        let has_sources = copy.files.iter().all(|file| fs::symlink_metadata(&file.source).is_ok());
+        if copy.targets().any(is_in_use) {
+            unpublished.extend(copy.files.iter().map(|file| &file.source));
+        } else if has_sources {
+            if fs::remove_file(&copy.path).is_ok() {
+                cleanup.removed.push(copy.path);
+            }
+        } else {
+            unpublished.extend(copy.files.iter().map(|file| &file.source));
+            cleanup.kept.push(copy.path);
         }
     }
     let moved = files
@@ -463,14 +498,7 @@ fn is_disposal_directory_of(directory: &str, name: &str) -> bool {
 
 /// Whether a file name is one that a staged copy of `target` gets, also when both files were kept.
 fn is_staged_copy_of(name: &str, target: &str) -> bool {
-    let is_number = |text: &str| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
-    let Some(name) = name
-        .strip_suffix(STAGED_COPY_EXTENSION)
-        .and_then(|name| name.strip_suffix('.'))
-    else {
-        return false;
-    };
-    let is_target = |name: &str| {
+    staged_target_names(name).any(|name| {
         if name == target {
             return true;
         }
@@ -479,11 +507,26 @@ fn is_staged_copy_of(name: &str, target: &str) -> bool {
         numbered
             .and_then(|rest| rest.split_once(')'))
             .is_some_and(|(number, rest)| is_number(number) && rest.trim_start_matches('.') == extension)
-    };
-    is_target(name)
-        || name
-            .rsplit_once('.')
-            .is_some_and(|(name, counter)| is_number(counter) && is_target(name))
+    })
+}
+
+/// The names of the files that a staged copy can become, or nothing when the name is not one of a staged copy.
+///
+/// A number at the end can be the counter of the copy or a part of the name of the file.
+fn staged_target_names(name: &str) -> impl Iterator<Item = &str> {
+    let name = name
+        .strip_suffix(STAGED_COPY_EXTENSION)
+        .and_then(|name| name.strip_suffix('.'));
+    let without_counter = name
+        .and_then(|name| name.rsplit_once('.'))
+        .filter(|(_, counter)| is_number(counter))
+        .map(|(name, _)| name);
+    name.into_iter().chain(without_counter)
+}
+
+/// Whether a text consists of digits.
+fn is_number(text: &str) -> bool {
+    !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit())
 }
 
 /// Encode a stored value.
@@ -680,7 +723,7 @@ mod test_journal {
         let journal = Journal::open_at(&database).unwrap();
         let loaded = journal.load().unwrap().remove(0);
         assert_eq!(loaded.state, JobState::Running);
-        let cleanup = clean_up_after_crash(&loaded.interrupted);
+        let cleanup = clean_up_after_crash(&loaded.interrupted, &|_| false);
         assert_eq!(cleanup.removed, [tree.join("to/from/2.bin.copy-tmp")]);
         assert_eq!(cleanup.kept, Vec::<PathBuf>::new());
         let recorder = journal.recorder(loaded.id);
@@ -733,7 +776,7 @@ mod test_journal {
             // The target of the second file is an older one.
             moved: Vec::new(),
         };
-        assert_eq!(clean_up_after_crash(&files), expected);
+        assert_eq!(clean_up_after_crash(&files, &|_| false), expected);
         assert_eq!(tree.files(), ["from/one.txt", "to/two.txt", "to/two.txt.copy-tmp"]);
     }
 
@@ -747,10 +790,34 @@ mod test_journal {
         let copy = stage_file_copy(&other, &tree.join("to/clip.mkv"), options, None).unwrap();
         let files = [interrupted(&tree, "from/clip.mkv", "to/clip.mkv")];
 
-        let cleanup = clean_up_after_crash(&files);
+        let locked = tree.join("to/clip.mkv");
+        let cleanup = clean_up_after_crash(&files, &|path| path == locked);
 
         assert_eq!(cleanup, CrashCleanup::default());
         assert_eq!(fs::read_to_string(copy.path()).unwrap(), "running");
+
+        let cleanup = clean_up_after_crash(&files, &|_| false);
+        assert_eq!(cleanup.removed, [copy.path()]);
+    }
+
+    #[test]
+    fn every_target_of_a_staged_copy_is_asked_for() {
+        let tree = TempTree::with_entries(&["from/clip.mkv", "to/clip (2).mkv.4.copy-tmp"]);
+        let files = [interrupted(&tree, "from/clip.mkv", "to/clip.mkv")];
+        for target in ["to/clip.mkv", "to/clip (2).mkv"].map(|target| tree.join(target)) {
+            let cleanup = clean_up_after_crash(&files, &|path| path == target);
+            assert_eq!(cleanup, CrashCleanup::default(), "{}", target.display());
+        }
+        let cleanup = clean_up_after_crash(&files, &|path| path == tree.join("to/other.mkv"));
+        assert_eq!(cleanup.removed, [tree.join("to/clip (2).mkv.4.copy-tmp")]);
+    }
+
+    #[test]
+    fn a_copy_in_use_is_no_sign_of_a_finished_move() {
+        let tree = TempTree::with_entries(&["from/", "to/clip.mkv", "to/clip.mkv.copy-tmp"]);
+        let files = [interrupted(&tree, "from/clip.mkv", "to/clip.mkv")];
+        assert_eq!(clean_up_after_crash(&files, &|_| true), CrashCleanup::default());
+        assert!(tree.exists("to/clip.mkv.copy-tmp"));
     }
 
     #[test]
@@ -763,7 +830,7 @@ mod test_journal {
             interrupted(&tree, "missing/offline.txt", "to/offline.txt"),
         ];
         let [gone, ..] = files.clone();
-        assert_eq!(clean_up_after_crash(&files).moved, [gone]);
+        assert_eq!(clean_up_after_crash(&files, &|_| false).moved, [gone]);
     }
 
     #[test]
@@ -782,7 +849,7 @@ mod test_journal {
             let (source, target) = (format!("from/{name}.txt"), format!("to/{name}.txt"));
             interrupted(&tree, &source, &target)
         });
-        assert_eq!(clean_up_after_crash(&files), CrashCleanup::default());
+        assert_eq!(clean_up_after_crash(&files, &|_| false), CrashCleanup::default());
         assert_eq!(
             tree.files(),
             [

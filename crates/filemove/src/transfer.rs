@@ -5,6 +5,8 @@
 //! The file operations go through a [`TransferBackend`], which tests replace to inject errors.
 //! [`JobLocks`] keeps other tools away from the files in flight.
 
+use std::cell::OnceCell;
+use std::collections::HashSet;
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -320,6 +322,31 @@ impl JobLocks {
         Ok(locks
             .iter()
             .any(|lock| Path::new(&lock.canonical_path).starts_with(&directory)))
+    }
+
+    /// A check whether anyone holds a path, this process included, for cleaning up after a crash.
+    ///
+    /// It reads the locks once, when it is asked for the first time.
+    /// The locks of a process that crashed do not count, and a lock database that fails counts as a holder.
+    pub fn usage_check(&self) -> impl Fn(&Path) -> bool {
+        let locked = OnceCell::new();
+        move |path| {
+            let Some(store) = &self.store else {
+                return false;
+            };
+            let locked = locked.get_or_init(|| {
+                let locks = store.list_live_locks().ok()?;
+                Some(
+                    locks
+                        .into_iter()
+                        .map(|lock| lock.canonical_path)
+                        .collect::<HashSet<_>>(),
+                )
+            });
+            locked
+                .as_ref()
+                .is_none_or(|locked| !locked.is_empty() && locked.contains(&normalize_lock_path(path)))
+        }
     }
 
     /// Lock the files that a batch changes: the targets, and the sources of a move.
@@ -1437,6 +1464,24 @@ mod test_job_locks {
             drop(batch);
             assert!(other.is_locked_by_other(&files[1].target).unwrap().is_none());
         }
+    }
+
+    #[test]
+    fn the_usage_check_counts_the_locks_of_every_holder() {
+        let tree = TempTree::new();
+        let files = ["own.mkv", "other.mkv", "free.mkv"].map(|name| planned(&tree, name));
+        let locks = JobLocks::new(Some(store(&tree, "filemove")));
+        let _own = locks.acquire(Operation::Copy, &files[..1]).unwrap();
+        let other = JobLocks::new(Some(store(&tree, "other")));
+        let _other = other.acquire(Operation::Copy, &files[1..2]).unwrap();
+
+        let is_in_use = locks.usage_check();
+
+        assert_eq!(
+            files.each_ref().map(|file| is_in_use(&file.target)),
+            [true, true, false]
+        );
+        assert!(!JobLocks::new(None).usage_check()(&files[0].target));
     }
 
     #[test]
