@@ -64,6 +64,8 @@ A failed change is printed as a warning and the command still runs.
 - An `indicatif` progress bar shows progress.
   Ctrl+C aborts gracefully after the current file, and a second Ctrl+C quits immediately.
 - The confirmation prompt shows the file count, total size, skipped files, and a warning in force mode.
+- A destination on a volume without a row in the index counts as outside the index, as excluded paths do,
+  so the entries of the moved files are removed. The plan says this before the prompt.
 - Files already in the destination directory or any of its subdirectories are counted,
   but neither moved nor reported as skips.
 - Duplicate file names across the search results are skipped, and the first occurrence wins.

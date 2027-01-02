@@ -796,7 +796,7 @@ lines 738 to 740), and the rollback copies the file back.
 Every file of the batch is copied twice and nothing is moved.
 The rollback cannot be interrupted, and the only copy of the file is on the other volume in between.
 
-- [ ] **10.2** `filefind-cli: decide where a move is indexed before it starts`
+- [x] **10.2** `filefind-cli: decide where a move is indexed before it starts`
 
   Tests: a move to a directory on a volume without a row, with `paths` empty.
   The files are moved once, their source entries are removed, and no rollback runs.

@@ -270,7 +270,9 @@ after displaying the normal search results.
   If restoration fails, the preserved path is reported.
   Filesystem and database operations cannot share a single atomic transaction.
 - If source and destination hashes match, the existing destination is retained and only the source is removed.
-  Moves to a volume not present in the index fail safely rather than keeping the source volume ID.
+- **Destination outside the index**: The files are moved and their entries leave the index,
+  as with an excluded directory, a directory outside the configured `paths`, or a volume that is not indexed.
+  The move plan says so before the prompt.
 - **File already in the destination directory**: silently counted, not moved or reported as a skip.
 
 ## Duplicates Feature

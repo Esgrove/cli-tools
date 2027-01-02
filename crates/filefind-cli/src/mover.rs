@@ -216,6 +216,7 @@ pub fn move_files(
     }
 
     // Print move plan and ask for confirmation
+    let leaves_index = !resolve_destination_target(&destination, database, Some(path_mappings), index_scope)?.in_scope;
     print_move_plan(
         filter_result.files_to_move.len(),
         &destination,
@@ -223,6 +224,7 @@ pub fn move_files(
         filter_result.already_at_destination,
         &filter_result.skipped_files,
         force_overwrite,
+        leaves_index,
     );
 
     if !prompt_confirmation()? {
@@ -287,6 +289,7 @@ fn print_move_plan(
     already_at_destination: u64,
     skipped_files: &[SkippedFile],
     force_overwrite: bool,
+    leaves_index: bool,
 ) {
     println!(
         "\n{} {} ({}) → {}",
@@ -308,6 +311,13 @@ fn print_move_plan(
             "{} {}",
             "Skipping".bold(),
             format!("{} files", skipped_files.len()).yellow(),
+        );
+    }
+
+    if leaves_index {
+        println!(
+            "{}",
+            "The destination is not indexed, so the moved files leave the index".yellow()
         );
     }
 
@@ -620,16 +630,18 @@ fn move_indexed_file(
 }
 
 /// Resolve the database key and index-scope status for `destination`.
-fn resolve_destination_target(destination: &Path, context: &MoveContext<'_>) -> Result<DestinationTarget, MoveError> {
-    let key = resolve_stored_destination_key(destination, context.path_mappings);
-    let key = context
-        .database
-        .stored_destination_spelling(&key)
-        .map_err(MoveError::Failed)?;
-    let volume = context.database.get_volume_for_path(&key).map_err(MoveError::Failed)?;
-    let in_scope = context
-        .index_scope
-        .is_included(&key, volume.as_ref().map(|entry| entry.mount_point.as_str()));
+///
+/// A destination on no indexed volume is out of scope, since the index has no volume to store it under.
+fn resolve_destination_target(
+    destination: &Path,
+    database: &Database,
+    path_mappings: Option<&HashMap<String, String>>,
+    index_scope: &IndexScope,
+) -> Result<DestinationTarget> {
+    let key = database.stored_destination_spelling(&resolve_stored_destination_key(destination, path_mappings))?;
+    let in_scope = database
+        .get_volume_for_path(&key)?
+        .is_some_and(|volume| index_scope.is_included(&key, Some(&volume.mount_point)));
     Ok(DestinationTarget {
         key,
         in_scope,
@@ -753,7 +765,13 @@ fn move_indexed_file_with(
     }
     let source_size = source_meta.len();
     let dest_meta = fs::symlink_metadata(destination).ok();
-    let mut target = resolve_destination_target(destination, context)?;
+    let mut target = resolve_destination_target(
+        destination,
+        context.database,
+        context.path_mappings,
+        context.index_scope,
+    )
+    .map_err(MoveError::Failed)?;
 
     if let Some(ref existing_dest_meta) = dest_meta {
         target.replaced = differently_spelled_entry(destination, &target.key, &file.full_path, context.database)
@@ -2955,5 +2973,72 @@ mod test_mapped_share_spelling {
             share.indexed_paths(),
             [share.stored(r"renamed\movie.mkv"), share.stored(r"renamed\other.mkv")]
         );
+    }
+}
+
+#[cfg(test)]
+mod test_unindexed_destination {
+    use std::cell::Cell;
+
+    use cli_tools_common::test_support::TempTree;
+    use filefind_common::types::{IndexedVolume, VolumeType};
+
+    use super::*;
+
+    #[test]
+    fn files_move_once_and_leave_the_index() {
+        let tree = TempTree::new();
+        let indexed = tree.path().join("indexed");
+        let outside = tree.path().join("outside");
+        fs::create_dir(&indexed).unwrap();
+        fs::create_dir(&outside).unwrap();
+        let database = Database::open_in_memory().unwrap();
+        let volume_id = database
+            .upsert_volume(&IndexedVolume::new(
+                "INDEXED".into(),
+                indexed.to_string_lossy().into_owned(),
+                VolumeType::Local,
+            ))
+            .unwrap();
+        let abort_flag = AtomicBool::new(false);
+        let transfers = Cell::new(0);
+        // No configured paths, so the scope itself includes every path.
+        let context = MoveContext {
+            destination: &outside,
+            force_overwrite: false,
+            database: &database,
+            abort_flag: &abort_flag,
+            lock_store: None,
+            path_mappings: None,
+            index_scope: &IndexScope::default(),
+        };
+
+        for name in ["one.txt", "two.txt"] {
+            let source = indexed.join(name);
+            fs::write(&source, name).unwrap();
+            let entry = FileEntry::new(volume_id, name.into(), source.to_string_lossy().into_owned(), false);
+            database.insert_file(&entry).unwrap();
+            let destination = outside.join(name);
+
+            let moved = move_indexed_file_with(
+                &entry,
+                &source,
+                &destination,
+                name,
+                &ProgressBar::hidden(),
+                &context,
+                |from, to, size, progress_bar, abort_flag| {
+                    transfers.set(transfers.get() + 1);
+                    move_single_file(from, to, size, progress_bar, abort_flag)
+                },
+            );
+
+            assert!(matches!(moved, Ok(7)), "{moved:?}");
+            assert!(!source.exists());
+            assert_eq!(fs::read_to_string(&destination).unwrap(), name);
+        }
+
+        assert_eq!(transfers.get(), 2);
+        assert_eq!(database.get_all_files().unwrap(), Vec::new());
     }
 }

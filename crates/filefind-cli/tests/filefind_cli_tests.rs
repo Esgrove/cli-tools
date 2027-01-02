@@ -893,3 +893,36 @@ fn malformed_config_stops_the_run_with_the_file_and_the_problem() {
         "{stderr}"
     );
 }
+
+#[test]
+fn move_plan_says_when_the_files_leave_the_index() {
+    let harness = CliHarness::new();
+    let indexed = harness.root.join("indexed");
+    let other = indexed.join("other");
+    let outside = harness.root.join("outside");
+    fs::create_dir_all(&other).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+    let database = harness.open_database();
+    let volume = IndexedVolume::new("PLAN".into(), indexed.to_string_lossy().into_owned(), VolumeType::Local);
+    let volume_id = database.upsert_volume(&volume).unwrap();
+    for name in ["kept.txt", "export.txt"] {
+        let source = indexed.join(name);
+        fs::write(&source, name).unwrap();
+        database.insert_file(&indexed_file(volume_id, &source, 8)).unwrap();
+    }
+    drop(database);
+
+    for (directory, name, leaves_index) in [(&other, "kept.txt", false), (&outside, "export.txt", true)] {
+        let output = harness.run_with_stdin(&["-l", "--move", &directory.to_string_lossy(), name], "y\n");
+
+        assert!(output.status.success(), "{output:?}");
+        assert!(directory.join(name).is_file());
+        let printed = stdout(&output);
+        assert_eq!(printed.contains("leave the index"), leaves_index, "{printed}");
+        let stored = harness
+            .open_database()
+            .get_file_by_path(&directory.join(name).to_string_lossy())
+            .unwrap();
+        assert_eq!(stored.is_some(), !leaves_index);
+    }
+}
