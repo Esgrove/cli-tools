@@ -209,7 +209,7 @@ When a drive is scanned with `ScanCoverage::Subtrees`, the scan does not advance
 A record that fails is then read again after every recovery scan.
 Task 2.3 removes the known record of this kind. This task confirms that no other record can repeat.
 
-- [ ] **2.5** `filefind-daemon: test that a failed record is not replayed forever`
+- [x] **2.5** `filefind-daemon: test that a failed record is not replayed forever`
 
   Test: a drive with subtree coverage and a record that fails once.
   After one recovery scan the monitor continues past the record.

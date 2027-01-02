@@ -103,6 +103,13 @@ pub struct Daemon {
     /// NTFS drives whose USN read or apply failed and must be reconciled before advancing again.
     failed_usn_drives: HashSet<char>,
 
+    /// Where the journals of the failed drives ended before the scan that recovered them.
+    ///
+    /// The scan covers every record before that position,
+    /// also when it covers only some roots of a drive and leaves the stored bookmark as it was.
+    /// The next monitor of the drive starts there, so a record that failed or expired is not met again.
+    recovered_usns: HashMap<char, i64>,
+
     /// NTFS drives whose monitor was dropped because their volume is not mounted.
     absent_drives: BTreeSet<char>,
 
@@ -235,6 +242,7 @@ impl Daemon {
             recovery_pending: false,
             unavailable_roots_pending: false,
             failed_usn_drives: HashSet::new(),
+            recovered_usns: HashMap::new(),
             absent_drives: BTreeSet::new(),
             batch_limits: ChangeBatchLimits::default(),
             schedule,
@@ -598,7 +606,12 @@ impl Daemon {
         if clean {
             scan_config.daemon.force_clean_scan = true;
         }
+        let journal_ends = self.failed_journal_ends();
         let scan_result = run_configured_scan(&scan_config).await;
+        self.recovered_usns = match &scan_result {
+            Ok(outcome) if !outcome.has_task_failures() => journal_ends,
+            _ => HashMap::new(),
+        };
         let cache_result = if scan_result.is_ok() {
             self.build_path_cache()
         } else {
@@ -631,6 +644,17 @@ impl Daemon {
             anyhow::bail!("{failed_monitors} USN monitor(s) could not restart");
         }
         Ok(())
+    }
+
+    /// Where the journal of each failed drive ends now.
+    fn failed_journal_ends(&self) -> HashMap<char, i64> {
+        self.failed_usn_drives
+            .iter()
+            .filter_map(|drive| {
+                let journal = self.volume_monitors.get(drive)?.usn_monitor.as_ref()?;
+                Some((*drive, journal.query_journal().ok()?.next_usn))
+            })
+            .collect()
     }
 
     /// Start the monitor of every followed drive again after a scan, and return how many mounted drives failed.
@@ -819,7 +843,9 @@ impl Daemon {
     }
 
     /// Start the monitor of a drive whose mounted disk has `serial_number`,
-    /// reading the journal through what `open_journal` returns for the stored bookmark.
+    /// reading the journal through what `open_journal` returns for the position to start from.
+    ///
+    /// That is the stored bookmark, or the position up to which a scan recovered the drive.
     fn start_usn_monitor_with(
         &mut self,
         drive_letter: char,
@@ -832,7 +858,11 @@ impl Daemon {
         let Some(volume_id) = volume.id else {
             return Ok(false);
         };
-        let last_usn = volume.last_usn.unwrap_or(0);
+        let last_usn = self
+            .recovered_usns
+            .remove(&drive_letter)
+            .or(volume.last_usn)
+            .unwrap_or(0);
 
         info!("Starting USN monitor for {drive_letter}:");
         let monitor = VolumeMonitor {
@@ -6315,6 +6345,20 @@ mod test_absent_drives {
 
     fn fail_to_start(_: &mut Daemon, _: char) -> Result<bool> {
         anyhow::bail!("no volume")
+    }
+
+    #[test]
+    fn recovered_drive_continues_after_the_records_that_failed() {
+        let mut daemon = daemon_with_failed_drive();
+        // A scan of some roots of the drive leaves the stored bookmark at 700.
+        daemon.recovered_usns.insert('D', 900);
+
+        assert_eq!(daemon.restart_usn_monitors(|_| true, start_from_bookmark), 0);
+        assert_eq!(daemon.volume_monitors[&'D'].last_usn, 900);
+
+        // A later scan of a healthy drive starts from the stored bookmark again.
+        assert_eq!(daemon.restart_usn_monitors(|_| true, start_from_bookmark), 0);
+        assert_eq!(daemon.volume_monitors[&'D'].last_usn, 700);
     }
 
     fn next_scan_after_an_hour(daemon: &Daemon) -> Option<ScanReason> {
