@@ -630,7 +630,7 @@ MFT scans, journal records, watcher events, and created entries check each path 
 while the walker never enters the directory.
 The doc comment of `is_excluded` promises the check for every ancestor.
 
-- [ ] **7.1** `filefind-common: exclude what is below a directory that a suffix rule matches`
+- [x] **7.1** `filefind-common: exclude what is below a directory that a suffix rule matches`
 
   Tests in the scope tests: `*.bak`, `*.photoslibrary`, and `*\node_modules` against a matching directory,
   a file in it, a file two levels down, and a sibling whose name only contains the suffix in the middle.

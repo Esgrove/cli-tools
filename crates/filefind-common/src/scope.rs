@@ -126,8 +126,13 @@ struct PathForms<'a> {
 /// How a normalized exclude rule matches a normalized path.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ExcludeMatcher {
-    /// `*suffix` matches paths ending with the suffix.
-    Suffix(String),
+    /// `*suffix` matches paths with a component that ends with the suffix, and so what is below such a directory.
+    Suffix {
+        /// The text after the wildcard.
+        suffix: String,
+        /// The separator of this form.
+        separator: char,
+    },
     /// `*inner*` matches paths containing the inner text.
     Contains(String),
     /// `prefix*` matches paths starting with the prefix.
@@ -494,7 +499,10 @@ impl ExcludeMatcher {
     fn new(normalized_pattern: &str, separator: char) -> Self {
         if let Some(rest) = normalized_pattern.strip_prefix('*') {
             return rest.strip_suffix('*').map_or_else(
-                || Self::Suffix(rest.to_string()),
+                || Self::Suffix {
+                    suffix: rest.to_string(),
+                    separator,
+                },
                 |inner| Self::Contains(inner.to_string()),
             );
         }
@@ -510,7 +518,7 @@ impl ExcludeMatcher {
     /// Return whether the matcher matches a path normalized the same way as the rule.
     fn matches(&self, normalized_path: &str) -> bool {
         match self {
-            Self::Suffix(suffix) => normalized_path.ends_with(suffix.as_str()),
+            Self::Suffix { suffix, separator } => ends_a_component(normalized_path, suffix, *separator),
             Self::Contains(inner) => normalized_path.contains(inner.as_str()),
             Self::Prefix(prefix) => normalized_path.starts_with(prefix.as_str()),
             Self::Components { run, separator } => contains_component_run(normalized_path, run, *separator),
@@ -822,6 +830,25 @@ fn contains_component_run(path: &str, run: &str, separator: char) -> bool {
             return true;
         }
         search_start = start + run.chars().next().map_or(1, char::len_utf8);
+    }
+    false
+}
+
+/// Return whether `suffix` occurs in `path` at the end or directly before a separator.
+fn ends_a_component(path: &str, suffix: &str, separator: char) -> bool {
+    if path.ends_with(suffix) {
+        return true;
+    }
+    let mut search_start = 0;
+    while let Some(offset) = path.get(search_start..).and_then(|rest| rest.find(suffix)) {
+        let start = search_start + offset;
+        if path
+            .get(start + suffix.len()..)
+            .is_some_and(|after| after.starts_with(separator))
+        {
+            return true;
+        }
+        search_start = start + suffix.chars().next().map_or(1, char::len_utf8);
     }
     false
 }
@@ -1222,6 +1249,37 @@ mod test_scope_prepared_rules {
         assert!(star.is_excluded(r"C:\anything", None));
         let double_star = scope_with_exclude("**");
         assert!(double_star.is_excluded(r"C:\anything", None));
+    }
+
+    #[test]
+    fn suffix_exclusions_match_everything_below_a_matching_directory() {
+        for (rule, directory, sibling) in [
+            ("*.bak", r"C:\x\dir.bak", r"C:\x\dir.bak.old"),
+            (
+                "*.photoslibrary",
+                r"C:\x\Trip.photoslibrary",
+                r"C:\x\Trip.photoslibrary2",
+            ),
+            (r"*\node_modules", r"C:\x\node_modules", r"C:\x\node_modules_old"),
+            ("*.bak", "/x/dir.bak", "/x/dir.bak.old"),
+            ("*.photoslibrary", "/x/Trip.photoslibrary", "/x/Trip.photoslibrary2"),
+            ("*/node_modules", "/x/node_modules", "/x/node_modules_old"),
+        ] {
+            let scope = scope_with_exclude(rule);
+            let separator = if directory.starts_with('/') { '/' } else { '\\' };
+            for path in [
+                directory.to_string(),
+                format!("{directory}{separator}keep.txt"),
+                format!("{directory}{separator}sub{separator}keep.txt"),
+            ] {
+                assert!(scope.is_excluded(&path, None), "{rule} {path}");
+            }
+            for path in [sibling.to_string(), format!("{sibling}{separator}keep.txt")] {
+                assert!(!scope.is_excluded(&path, None), "{rule} {path}");
+            }
+        }
+        // The first occurrence is inside a name, and only the second one ends a component.
+        assert!(scope_with_exclude("*aa").is_excluded(r"C:\aaab\xaaa\file.txt", None));
     }
 
     fn scope_with_exclude(pattern: &str) -> IndexScope {
