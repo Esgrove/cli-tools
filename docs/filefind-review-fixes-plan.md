@@ -382,7 +382,7 @@ so `ensure_watches` for a root that came back never returns and the main loop st
 `AGENTS.md` forbids the callback to take a lock that is held during a call into `notify`.
 A bounded blocking send is the same dependency through a channel.
 
-- [ ] **4.2** `filefind-daemon: never block the notify thread on a full channel`
+- [x] **4.2** `filefind-daemon: never block the notify thread on a full channel`
 
   Tests: with a channel of capacity one that nobody drains, the handler returns for every event,
   and `rescan_needed` is set once an event was dropped.

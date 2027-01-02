@@ -524,9 +524,11 @@ impl NotifyHandler {
         if let Some(path) = event.paths.first() {
             self.dead_watches.prove(path);
         }
-        // Use blocking send since this runs in a sync callback.
-        if self.events.blocking_send(event).is_err() {
-            self.rescan_needed.store(true, Ordering::Release);
+        // `notify` answers `watch` on the thread of this callback,
+        // so waiting here for the daemon to drain the channel would stop a daemon that registers a path.
+        // An event that does not fit is left to a scan.
+        if self.events.try_send(event).is_err() && !self.rescan_needed.swap(true, Ordering::AcqRel) {
+            warn!("File watcher dropped events that the daemon could not take in time, requesting a scan");
         }
     }
 
@@ -1135,6 +1137,46 @@ mod tests {
 
         assert!(!matches_exclude_patterns("any_file.txt", &patterns));
         assert!(!matches_exclude_patterns("", &patterns));
+    }
+}
+
+#[cfg(test)]
+mod test_full_channel {
+    use notify::event::CreateKind;
+
+    use super::*;
+
+    /// Report `count` created files below a watched root to a handler whose channel holds `capacity` events.
+    fn report_creates(capacity: usize, count: usize) -> (FileWatcher, mpsc::Receiver<Event>) {
+        let root = PathBuf::from("root");
+        let watcher = FileWatcher::new(vec![root.clone()], Vec::new(), 100, true);
+        let (sender, receiver) = mpsc::channel(capacity);
+        let handler = watcher.notify_handler(sender);
+        for index in 0..count {
+            let event = Event::new(notify::EventKind::Create(CreateKind::File));
+            handler.handle(Ok(event.add_path(root.join(index.to_string()))));
+        }
+        (watcher, receiver)
+    }
+
+    #[test]
+    fn handler_returns_and_requests_a_scan_when_nobody_drains_the_channel() {
+        let (watcher, mut receiver) = report_creates(1, 5);
+
+        assert!(watcher.take_rescan_request());
+        assert!(receiver.try_recv().is_ok());
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[test]
+    fn every_event_arrives_when_the_channel_has_room() {
+        let (watcher, mut receiver) = report_creates(5, 5);
+
+        assert!(!watcher.take_rescan_request());
+        for index in 0..5 {
+            let event = receiver.try_recv().unwrap();
+            assert_eq!(event.paths, [PathBuf::from("root").join(index.to_string())]);
+        }
     }
 }
 

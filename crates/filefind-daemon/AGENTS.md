@@ -128,6 +128,7 @@ and the root `AGENTS.md` for the general workspace rules.
   A watch that the operating system refuses at once counts as dead from the start.
   The state is in `watcher/dead_watches.rs`.
   The `notify` callback never takes a lock that is held during a call into `notify`, since that would deadlock.
+  For the same reason it never waits on a full channel. It drops the event and requests a scan.
 - An elevated daemon runs in its own logon session and may not reach a UNC path the user's session reaches,
   while a mapped drive letter works when `EnableLinkedConnections` is set.
 - A delete event for a watched root never removes entries,
