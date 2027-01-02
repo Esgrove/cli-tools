@@ -555,6 +555,19 @@ impl NotifyHandler {
     }
 }
 
+/// The changes that the watcher would send for `renames`, each reported with both names, within one debounce period.
+#[cfg(test)]
+pub fn debounced_renames(renames: &[(PathBuf, PathBuf)], scope: &IndexScope) -> Vec<FileChangeEvent> {
+    let now = std::time::Instant::now();
+    let mut pending_events = PendingEvents::new();
+    for (from, to) in renames {
+        let kind = notify::EventKind::Modify(notify::event::ModifyKind::Name(notify::event::RenameMode::Both));
+        let event = Event::new(kind).add_path(from.clone()).add_path(to.clone());
+        pending_events.ingest_with_scope(event, scope, now);
+    }
+    pending_events.take_all()
+}
+
 /// Replay captured watcher events through the debouncer the watcher uses, at their captured times.
 ///
 /// `rebase_path` maps each captured path to the path to replay, such as a temporary directory standing in for a share.

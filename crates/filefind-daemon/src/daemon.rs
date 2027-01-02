@@ -6878,3 +6878,110 @@ mod test_missing_paths_below_a_watched_root {
         assert!(!daemon.file_watcher.as_ref().unwrap().take_rescan_request());
     }
 }
+
+#[cfg(test)]
+mod test_rename_chains_in_one_window {
+    use std::fs;
+
+    use cli_tools_common::test_support::TempTree;
+
+    use super::*;
+    use crate::watcher::debounced_renames;
+
+    /// Index entries named by `names`, rename them on disk and in the watcher,
+    /// and return the indexed names with the contents that each name has on disk.
+    fn names_after(names: &[&str], renames: &[(&str, &str)], is_directory: bool) -> Vec<String> {
+        let tree = TempTree::new();
+        let root = tree.path().to_string_lossy().into_owned();
+        let mut config = Config::default();
+        config.daemon.paths = vec![root.clone()];
+        let mut daemon = Daemon::new(config, DaemonOptions::default());
+        let database = Database::open_in_memory().unwrap();
+        let volume_id = database
+            .upsert_volume(&IndexedVolume::new_walked(&root, VolumeType::Local))
+            .unwrap();
+        let insert = |path: PathBuf, is_directory: bool| {
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            let entry = FileEntry::new(volume_id, name, path.to_string_lossy().into_owned(), is_directory);
+            database.insert_file(&entry).unwrap();
+        };
+        for name in names {
+            let path = tree.path().join(name);
+            if is_directory {
+                fs::create_dir(&path).unwrap();
+                fs::write(path.join(format!("in {name}")), name).unwrap();
+                insert(path.join(format!("in {name}")), false);
+            } else {
+                fs::write(&path, name).unwrap();
+            }
+            insert(path, is_directory);
+        }
+        daemon.database = Some(Arc::new(database));
+        daemon.build_path_cache().unwrap();
+
+        let paths: Vec<(PathBuf, PathBuf)> = renames
+            .iter()
+            .map(|(from, to)| (tree.path().join(from), tree.path().join(to)))
+            .collect();
+        for (from, to) in &paths {
+            fs::rename(from, to).unwrap();
+        }
+        for change in debounced_renames(&paths, &daemon.scope) {
+            assert!(daemon.apply_change_event(change, None));
+        }
+
+        let mut indexed: Vec<String> = daemon
+            .database
+            .as_ref()
+            .unwrap()
+            .get_all_files()
+            .unwrap()
+            .into_iter()
+            .map(|entry| {
+                let relative = Path::new(&entry.full_path).strip_prefix(tree.path()).unwrap();
+                assert!(tree.path().join(relative).exists(), "{}", relative.display());
+                relative.to_string_lossy().replace('\\', "/")
+            })
+            .collect();
+        indexed.sort();
+        indexed
+    }
+
+    const SWAP: [(&str, &str); 3] = [("a", "tmp"), ("b", "a"), ("tmp", "b")];
+
+    #[test]
+    fn swapped_names_both_stay_indexed() {
+        assert_eq!(names_after(&["a", "b"], &SWAP, false), ["a", "b"]);
+        assert_eq!(names_after(&["a", "b"], &SWAP, true), ["a", "a/in b", "b", "b/in a"]);
+    }
+
+    #[test]
+    fn rotated_names_stay_indexed() {
+        let rotation = [("a", "tmp"), ("b", "b.old"), ("tmp", "b")];
+
+        assert_eq!(names_after(&["a", "b"], &rotation, false), ["b", "b.old"]);
+        assert_eq!(
+            names_after(&["a", "b"], &rotation, true),
+            ["b", "b.old", "b.old/in b", "b/in a"]
+        );
+    }
+
+    #[test]
+    fn cycle_of_three_names_stays_indexed() {
+        let cycle = [("a", "tmp"), ("c", "a"), ("b", "c"), ("tmp", "b")];
+
+        assert_eq!(names_after(&["a", "b", "c"], &cycle, false), ["a", "b", "c"]);
+        assert_eq!(
+            names_after(&["a", "b", "c"], &cycle, true),
+            ["a", "a/in c", "b", "b/in a", "c", "c/in b"]
+        );
+    }
+
+    #[test]
+    fn chain_onto_an_unrelated_name_leaves_only_the_last_one() {
+        let chain = [("a", "b"), ("b", "c")];
+
+        assert_eq!(names_after(&["a"], &chain, false), ["c"]);
+        assert_eq!(names_after(&["a"], &chain, true), ["c", "c/in a"]);
+    }
+}

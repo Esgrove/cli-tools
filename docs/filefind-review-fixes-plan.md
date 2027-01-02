@@ -399,7 +399,7 @@ collapses `a` to `tmp` and `tmp` to `b` into `a` to `b` and keeps the sequence n
 With `b` to `a` between the two, as `BatchRenamer` renames a swap, the collapsed rename is emitted first.
 The handler then removes the entry of `b` that it has just written, and the index ends with `a` alone.
 
-- [ ] **4.3** `filefind-daemon: order a collapsed rename after the renames it follows`
+- [x] **4.3** `filefind-daemon: order a collapsed rename after the renames it follows`
 
   Tests in the root-level test modules of `pending_events.rs`:
 

@@ -243,8 +243,16 @@ impl PendingEvents {
     }
 
     /// Record a rename, folding it into any pending change of the old path.
+    ///
+    /// A chain of renames stays as it happened when another pending change touches either end of it,
+    /// as in a swap of two names through a temporary one, since no single rename in its place has a correct order.
     fn rename(&mut self, from: PathBuf, to: PathBuf, now: Instant) {
-        let (event, first_seen, sequence) = match self.changes.remove(&from) {
+        let pending = if self.is_chain_entangled(&from, &to) {
+            None
+        } else {
+            self.changes.remove(&from)
+        };
+        let (event, first_seen, sequence) = match pending {
             // A file created and renamed within the debounce period is simply created at its new name.
             Some(PendingChange {
                 event: FileChangeEvent::Created(_),
@@ -292,6 +300,33 @@ impl PendingEvents {
                 sequence: overwritten_sequence,
             });
         }
+    }
+
+    /// Whether another pending change touches the first name or `to`, the last name,
+    /// of the chain that a pending rename to `from` starts.
+    fn is_chain_entangled(&self, from: &Path, to: &Path) -> bool {
+        let Some(PendingChange {
+            event: FileChangeEvent::Renamed { from: original, .. },
+            ..
+        }) = self.changes.get(from)
+        else {
+            return false;
+        };
+        let is_end = |path: &Path| path == original || path == to;
+        let other_changes = self
+            .changes
+            .iter()
+            .filter(|(path, _)| path.as_path() != from)
+            .map(|(_, pending)| pending);
+        self.rename_sources.iter().any(|source| is_end(&source.path))
+            || other_changes
+                .chain(&self.detached_deletes)
+                .any(|pending| match &pending.event {
+                    FileChangeEvent::Renamed { from, to } => is_end(from) || is_end(to),
+                    FileChangeEvent::Created(path)
+                    | FileChangeEvent::Modified(path)
+                    | FileChangeEvent::Deleted(path) => is_end(path),
+                })
     }
 
     /// Record a change for `path`, keeping a pending create or rename when a modify arrives afterwards.

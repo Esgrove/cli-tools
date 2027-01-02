@@ -140,6 +140,8 @@ and the root `AGENTS.md` for the general workspace rules.
 - Receives change notifications in real time, debounced before they reach the daemon.
 - Renames become a single rename change when both the old and the new name are known.
   An old name without a new one within the debounce period is a delete, and a new name without an old one is a create.
+- A chain of renames within the debounce period becomes one rename,
+  unless another change touches its first or last name, as in a swap of two names.
 - A renamed indexed directory moves its whole subtree in the index, and a deleted one removes it.
 - The events of one drain are written through a `ChangeBatch`, see "Batched index writes".
 
