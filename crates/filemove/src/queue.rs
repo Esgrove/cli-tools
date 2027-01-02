@@ -824,19 +824,26 @@ impl Shared {
     ///
     /// A run that continues the job finds the same names then, instead of choosing others.
     fn settle_names(this: &Arc<Self>, run: &JobRun) -> Arc<TransferJob> {
-        let Some(job) = run.job.with_free_names() else {
+        let Some(named) = run.job.with_free_names() else {
             return Arc::clone(&run.job);
         };
-        let job = Arc::new(job);
-        if let Ok(queued) = this.lock().job(run.id) {
-            queued.job = Arc::clone(&job);
-        }
-        if let Some(writer) = &this.journal {
-            // The names have to be stored before the first file gets one.
-            writer.flush();
-            if let Err(error) = writer.journal.set_job(run.id, &job) {
-                RunObserver { shared: this, run }.show(format!("The transfer could not be stored: {error:#}"));
-            }
+        let (job, stored) = {
+            let mut state = this.lock();
+            let Ok(queued) = state.job(run.id) else {
+                return Arc::new(named);
+            };
+            let job = queued.take_names(&named);
+            let (sender, stored) = channel();
+            let (id, changed) = (run.id, Arc::clone(&job));
+            this.write_journal(move |journal| {
+                let _ = sender.send(journal.set_job(id, &changed));
+                Ok(())
+            });
+            (job, stored)
+        };
+        // The names have to be stored before the first file gets one. Without a journal there is no answer.
+        if let Ok(Err(error)) = stored.recv() {
+            RunObserver { shared: this, run }.show(format!("The transfer could not be stored: {error:#}"));
         }
         job
     }
@@ -942,6 +949,14 @@ impl QueuedJob {
             earlier: self.earlier.clone(),
             interrupted: std::mem::take(&mut self.interrupted),
         }
+    }
+
+    /// Take the names that a run chose for its files, and return the job with them.
+    ///
+    /// Everything else stays as it is now, since the job can change while the run chooses.
+    fn take_names(&mut self, named: &TransferJob) -> Arc<TransferJob> {
+        Arc::make_mut(&mut self.job).sources.clone_from(&named.sources);
+        Arc::clone(&self.job)
     }
 
     /// Note how a run ended, and what the next one can leave out.
@@ -1453,6 +1468,47 @@ mod test_job_queue {
             .filter(|file| file.starts_with("a ("))
             .collect();
         assert_eq!(copies, ["a (2)/1.txt", "a (2)/2.txt", "a (2)/3.txt"]);
+    }
+
+    #[test]
+    fn a_chosen_name_keeps_options_that_changed_meanwhile() {
+        let tree = Setup::sources();
+        let source = tree.join("a/1.txt");
+        let options = TransferOptions::default();
+        let job = TransferJob::new(Operation::Copy, [source], &tree.join("a"), options).unwrap();
+        let mut queued = QueuedJob::new(JobId(1), Arc::new(job));
+        let run = queued.start();
+        let changed = TransferOptions {
+            unattended: !options.unattended,
+            ..options
+        };
+        Arc::make_mut(&mut queued.job).options = changed;
+
+        let job = queued.take_names(&run.job.with_free_names().unwrap());
+
+        assert_eq!(job.sources[0].relative_target, Path::new("1 (2).txt"));
+        assert_eq!(job.options, changed);
+        assert_eq!(queued.job, job);
+    }
+
+    #[test]
+    fn the_name_of_a_copy_beside_its_source_is_stored() {
+        let setup = Setup::new();
+        let mut job = setup.job("a/1.txt");
+        job.target = setup.tree.join("a");
+        let id = setup.queue.submit(job).unwrap();
+        // The copy waits for the gate, so its name is stored before the file is written.
+        setup.wait_for_copy(id);
+        let journaled = || {
+            let writer = setup.queue.shared.journal.as_ref().unwrap();
+            writer.journal.load().unwrap().remove(0).job
+        };
+        assert_eq!(journaled().sources[0].relative_target, Path::new("1 (2).txt"));
+
+        setup.gate.open();
+        setup.wait_for_state(id, JobState::Finished);
+        assert!(setup.tree.exists("a/1 (2).txt"));
+        assert_eq!(journaled().sources[0].relative_target, Path::new("1 (2).txt"));
     }
 
     /// A queue whose only job was in this state when its process crashed.

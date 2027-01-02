@@ -118,7 +118,7 @@ The current run still uses the new options through its `JobControl`.
 The status shows the old ones, and a later run starts from them.
 Only copy jobs with a source that is copied into its own directory are affected.
 
-- [ ] **2.1** `filemove: keep options that change while a copy gets its names`
+- [x] **2.1** `filemove: keep options that change while a copy gets its names`
 
   Move the merge into a method that a test can call without threads,
   such as `QueuedJob::take_names(&mut self, named: &TransferJob) -> Arc<TransferJob>`.
