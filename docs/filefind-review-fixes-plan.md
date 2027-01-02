@@ -534,7 +534,7 @@ The scan reports success with no entries and there is no fallback to a walk.
   and accepted only the unused ends of 4096 byte pages.
   The same check is assumed for `FSCTL_READ_USN_JOURNAL`, which needs administrator rights and was not tried.
   A bookmark of a deleted journal therefore fails its first read unless it is also a valid position of the new one,
-  which about one in ten multiples of eight is.
+  which fewer than one in ten of the multiples of eight in the measured range are.
   That also takes a new journal that has already grown past the bookmark while the daemon was down,
   so the journal id is not stored.
 
