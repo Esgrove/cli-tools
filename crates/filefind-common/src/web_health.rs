@@ -167,6 +167,14 @@ pub fn evaluate_server_reuse(
                     advice: "stop it or pass a different --port (or --port 0)",
                 };
             }
+            if !daemon_is_live && health.source == DataSourceKind::DaemonIpc {
+                return ReuseDecision::Incompatible {
+                    reason: format!(
+                        "The filefind-web server at {url} reads the index from filefindd, which is not running"
+                    ),
+                    advice: "start filefindd, stop the server, or pass a different --port (or --port 0)",
+                };
+            }
             ReuseDecision::ReuseExisting(health)
         }
     }
@@ -361,6 +369,36 @@ mod test_web_health {
             assert_eq!(format_host_port_url(host, 7878), "http://127.0.0.1:7878", "{host:?}");
         }
         assert_eq!(format_socket_target(" ::1 ", 7878), "[::1]:7878");
+    }
+
+    #[test]
+    fn a_dashboard_that_asks_a_stopped_daemon_is_not_reused() {
+        let health = |source| {
+            ServerProbe::FilefindWeb(WebHealthResponse {
+                service: WEB_SERVICE_NAME.to_string(),
+                status: "ok".to_string(),
+                source,
+                generation: 1,
+                allow_mutations: true,
+                database_id: Some("/db/a.redb".to_string()),
+            })
+        };
+        for (source, daemon_is_live, is_reused) in [
+            (DataSourceKind::DaemonIpc, true, true),
+            (DataSourceKind::DaemonIpc, false, false),
+            (DataSourceKind::OfflineDatabase, true, false),
+            (DataSourceKind::OfflineDatabase, false, true),
+            (DataSourceKind::EmbeddedDaemon, true, true),
+            // The dashboard answers from inside the daemon, so that daemon runs.
+            (DataSourceKind::EmbeddedDaemon, false, true),
+        ] {
+            let decision = evaluate_server_reuse(health(source), "/db/a.redb", true, daemon_is_live, "http://a");
+            assert_eq!(
+                matches!(decision, ReuseDecision::ReuseExisting(_)),
+                is_reused,
+                "{source:?} {daemon_is_live}"
+            );
+        }
     }
 
     #[test]

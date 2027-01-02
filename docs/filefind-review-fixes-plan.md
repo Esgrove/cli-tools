@@ -937,7 +937,7 @@ Its `<img>` requests to `/api/search` are served too, each a scan of the index.
 
 ### 12. The tray
 
-- [ ] **12.1** `filefind-tray: replace a dashboard that no longer fits the daemon` (P2, traced)
+- [x] **12.1** `filefind-tray: replace a dashboard that no longer fits the daemon` (P2, traced)
 
   `open_web_ui` in [app.rs](../crates/filefind-tray/src/app.rs) (lines 624 to 650)
   fails on `ReuseDecision::Incompatible` and keeps the process it started itself.

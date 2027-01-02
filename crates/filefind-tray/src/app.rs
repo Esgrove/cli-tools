@@ -5,6 +5,7 @@
 
 #[cfg(windows)]
 use std::ffi::OsStr;
+use std::net::TcpListener;
 #[cfg(windows)]
 use std::os::windows::ffi::OsStrExt;
 #[cfg(windows)]
@@ -36,7 +37,10 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use cli_tools_common::{format_number, open_url};
 use filefind_common::config::UserConfig;
-use filefind_common::web_health::{ReuseDecision, evaluate_server_reuse, format_host_port_url, probe_existing_server};
+use filefind_common::web_health::{
+    ReuseDecision, check_existing_server, evaluate_server_reuse, format_host_port_url, normalize_host,
+    probe_existing_server,
+};
 use filefind_common::{DaemonStateInfo, DaemonStatus, IPC_QUERY_TIMEOUT, IpcClient, database_identity};
 
 use crate::icons;
@@ -66,6 +70,12 @@ const EVENT_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 /// Longest time quitting waits for the worker thread to stop the web process and end.
 const WORKER_STOP_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Longest wait for a started dashboard to answer before its page is opened.
+const DASHBOARD_START_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Delay between the checks for a started dashboard having answered.
+const DASHBOARD_START_POLL_INTERVAL: Duration = Duration::from_millis(200);
 
 /// Delay between the checks for the worker thread having ended.
 const WORKER_STOP_POLL_INTERVAL: Duration = Duration::from_millis(10);
@@ -99,6 +109,27 @@ struct IpcWorkerHandle {
     thread: JoinHandle<()>,
 }
 
+/// A `filefind web` process that the tray started, with the address it serves.
+struct StartedDashboard {
+    /// The process, which the tray stops when it quits or replaces the dashboard.
+    process: Child,
+    /// Host the dashboard was started for.
+    host: String,
+    /// Port the dashboard listens on.
+    port: u16,
+}
+
+/// What "Open Web UI" does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DashboardPlan {
+    /// Open the running dashboard on this port in the browser.
+    Open(u16),
+    /// Start a dashboard, after stopping the one the tray started earlier.
+    Start,
+    /// Report why the dashboard in the way can be neither used nor replaced.
+    Refuse(String),
+}
+
 /// Commands sent from the UI event loop to the background IPC worker thread.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WorkerCommand {
@@ -127,6 +158,14 @@ impl IpcWorkerHandle {
         if !self.thread.is_finished() {
             warn!("The tray worker did not stop in time, a web process it started may keep running");
         }
+    }
+}
+
+impl StartedDashboard {
+    /// The port of this dashboard while its process runs and `host` is the one it was started for.
+    fn running_port(&mut self, host: &str) -> Option<u16> {
+        let is_running = matches!(self.process.try_wait(), Ok(None));
+        (is_running && self.host == host).then_some(self.port)
     }
 }
 
@@ -283,7 +322,7 @@ fn spawn_ipc_worker() -> IpcWorkerHandle {
     let thread = std::thread::Builder::new()
         .name("tray-ipc-worker".to_string())
         .spawn(move || {
-            let mut web_process: Option<Child> = None;
+            let mut dashboard: Option<StartedDashboard> = None;
             let ipc_client = IpcClient::new();
             info!("Checking initial daemon status...");
             if status_sender.send(get_daemon_status(&ipc_client)).is_err() {
@@ -325,16 +364,8 @@ fn spawn_ipc_worker() -> IpcWorkerHandle {
                     }
                     Ok(WorkerCommand::OpenWeb) => {
                         info!("Opening Filefind Web UI...");
-                        match open_web_ui() {
-                            Ok(Some(started)) => {
-                                // A healthy process from an earlier click would have been reused,
-                                // so the one this replaces is not serving the dashboard and is stopped.
-                                if let Some(mut replaced) = web_process.replace(started) {
-                                    stop_web_process(&mut replaced);
-                                }
-                            }
-                            Ok(None) => {}
-                            Err(error) => error!("Failed to open Web UI: {error:#}"),
+                        if let Err(error) = open_web_ui(&mut dashboard) {
+                            error!("Failed to open Web UI: {error:#}");
                         }
                     }
                     Ok(WorkerCommand::Shutdown) | Err(RecvTimeoutError::Disconnected) => break,
@@ -346,9 +377,9 @@ fn spawn_ipc_worker() -> IpcWorkerHandle {
                 }
             }
 
-            if let Some(mut started) = web_process {
+            if let Some(mut started) = dashboard {
                 info!("Stopping the filefind web process the tray started");
-                stop_web_process(&mut started);
+                stop_web_process(&mut started.process);
             }
         })
         .expect("Failed to spawn tray IPC worker thread");
@@ -619,46 +650,98 @@ fn resolve_sibling_executable(current_exe: Option<&Path>, base_name: &str) -> Pa
 
 /// Open the local `filefind` web dashboard, reusing a compatible running server or spawning `filefind web`.
 ///
-/// Returns the `filefind web` process when one was spawned, so the caller can stop it when the tray quits.
-/// The process has no console and no window, so nothing else would ever stop it.
-fn open_web_ui() -> Result<Option<Child>> {
+/// `started` is the dashboard of an earlier click, which is stopped before another one takes its place.
+/// Its process has no console and no window, so nothing but the tray would ever stop it.
+fn open_web_ui(started: &mut Option<StartedDashboard>) -> Result<()> {
     let user_config = UserConfig::load();
-    let host = user_config.web.host.as_str();
-    let port = user_config.web.port;
-    let url = format_host_port_url(host, port);
+    let web = &user_config.web;
+    let host = normalize_host(&web.host);
     let expected_database_id = database_identity(&user_config.database_path());
     let daemon_is_live = IpcClient::with_timeout(IPC_QUERY_TIMEOUT).is_daemon_running();
 
-    if port != 0 {
-        let probe = probe_existing_server(host, port);
-        match evaluate_server_reuse(
-            probe,
+    let started_port = started.as_mut().and_then(|dashboard| dashboard.running_port(host));
+    let plan = plan_dashboard(web.port, started_port, |port| {
+        evaluate_server_reuse(
+            probe_existing_server(host, port),
             &expected_database_id,
-            user_config.web.allow_mutations,
+            web.allow_mutations,
             daemon_is_live,
-            &url,
-        ) {
-            ReuseDecision::ReuseExisting(_) => {
-                info!("Reusing running filefind web dashboard at {url}");
-                open_url(&url).with_context(|| format!("Failed to open browser for {url}"))?;
-                return Ok(None);
-            }
-            ReuseDecision::Incompatible { reason, .. } => bail!("{reason}"),
-            ReuseDecision::StartNew => {}
+            &format_host_port_url(host, port),
+        )
+    });
+    match plan {
+        DashboardPlan::Open(port) => {
+            let url = format_host_port_url(host, port);
+            info!("Reusing running filefind web dashboard at {url}");
+            return open_url(&url).with_context(|| format!("Failed to open browser for {url}"));
         }
+        DashboardPlan::Refuse(reason) => bail!("{reason}"),
+        DashboardPlan::Start => {}
     }
 
+    if let Some(mut replaced) = started.take() {
+        info!("Stopping the filefind web process of an earlier click");
+        stop_web_process(&mut replaced.process);
+    }
+    let port = if web.port == 0 { free_port(host)? } else { web.port };
+    let process = spawn_dashboard(port, web.allow_mutations)?;
+    *started = Some(StartedDashboard {
+        process,
+        host: host.to_string(),
+        port,
+    });
+    if !web.open_browser {
+        // The setting keeps "filefind web" from opening the browser, and the user has just asked the tray for it.
+        open_when_ready(host.to_string(), port);
+    }
+    Ok(())
+}
+
+/// Decide what "Open Web UI" does.
+///
+/// `started_port` is the port of a dashboard the tray started that is still running,
+/// and `evaluate` probes a port and tells whether the dashboard there can be reused.
+/// With a configured port of zero only the dashboard of the tray has a known address.
+fn plan_dashboard(
+    configured_port: u16,
+    started_port: Option<u16>,
+    evaluate: impl FnOnce(u16) -> ReuseDecision,
+) -> DashboardPlan {
+    let Some(port) = (if configured_port == 0 {
+        started_port
+    } else {
+        Some(configured_port)
+    }) else {
+        return DashboardPlan::Start;
+    };
+    match evaluate(port) {
+        ReuseDecision::ReuseExisting(_) => DashboardPlan::Open(port),
+        ReuseDecision::StartNew => DashboardPlan::Start,
+        ReuseDecision::Incompatible { .. } if started_port == Some(port) => DashboardPlan::Start,
+        ReuseDecision::Incompatible { reason, .. } => DashboardPlan::Refuse(reason),
+    }
+}
+
+/// Find a free port on `host`, so the tray knows the address of a dashboard that may use any port.
+fn free_port(host: &str) -> Result<u16> {
+    let listener =
+        TcpListener::bind((normalize_host(host), 0)).with_context(|| format!("No free port found on \"{host}\""))?;
+    Ok(listener.local_addr().context("Failed to read the free port")?.port())
+}
+
+/// Start `filefind web` on `port` without a console.
+fn spawn_dashboard(port: u16, allow_mutations: bool) -> Result<Child> {
     let current_exe = std::env::current_exe().ok();
     let cli_path = resolve_cli_executable(current_exe.as_deref());
-    info!("Spawning {} web to serve dashboard at {url}", cli_path.display());
+    info!("Spawning {} web to serve dashboard on port {port}", cli_path.display());
 
     let mut command = Command::new(&cli_path);
     command
-        .arg("web")
+        .args(["web", "--port", &port.to_string()])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    if !user_config.web.allow_mutations {
+    if !allow_mutations {
         command.arg("--read-only");
     }
 
@@ -669,10 +752,27 @@ fn open_web_ui() -> Result<Option<Child>> {
         command.creation_flags(DETACHED_PROCESS | CREATE_NO_WINDOW);
     }
 
-    let web_process = command
+    command
         .spawn()
-        .with_context(|| format!("Failed to spawn {} web", cli_path.display()))?;
-    Ok(Some(web_process))
+        .with_context(|| format!("Failed to spawn {} web", cli_path.display()))
+}
+
+/// Open the dashboard at `host` and `port` in the browser once it answers, without blocking the caller.
+fn open_when_ready(host: String, port: u16) {
+    std::thread::spawn(move || {
+        let deadline = Instant::now() + DASHBOARD_START_TIMEOUT;
+        while Instant::now() < deadline {
+            if check_existing_server(&host, port) {
+                let url = format_host_port_url(&host, port);
+                if let Err(error) = open_url(&url) {
+                    error!("Failed to open browser for {url}: {error:#}");
+                }
+                return;
+            }
+            std::thread::sleep(DASHBOARD_START_POLL_INTERVAL);
+        }
+        error!("The filefind web dashboard on port {port} did not answer in time");
+    });
 }
 
 /// Stop a `filefind web` process the tray started and wait until it is gone.
@@ -1204,5 +1304,77 @@ mod test_windows_process_control {
     fn wide_strings_end_with_a_single_nul() {
         assert_eq!(to_wide(OsStr::new("open")), [111, 112, 101, 110, 0]);
         assert_eq!(to_wide(OsStr::new("")), [0]);
+    }
+}
+
+#[cfg(test)]
+mod test_dashboard_plan {
+    use filefind_common::web_health::{DataSourceKind, WebHealthResponse};
+
+    use super::*;
+
+    /// Plan for a click when the dashboard at the probed port gives `decision`.
+    fn plan(configured_port: u16, started_port: Option<u16>, decision: &ReuseDecision) -> DashboardPlan {
+        plan_dashboard(configured_port, started_port, |_| decision.clone())
+    }
+
+    fn incompatible() -> ReuseDecision {
+        ReuseDecision::Incompatible {
+            reason: "serves a snapshot".to_string(),
+            advice: "",
+        }
+    }
+
+    fn compatible() -> ReuseDecision {
+        ReuseDecision::ReuseExisting(WebHealthResponse {
+            service: "filefind-web".to_string(),
+            status: "ok".to_string(),
+            source: DataSourceKind::DaemonIpc,
+            generation: 1,
+            allow_mutations: true,
+            database_id: None,
+        })
+    }
+
+    #[test]
+    fn an_incompatible_dashboard_is_replaced_only_when_the_tray_started_it() {
+        assert_eq!(plan(7878, Some(7878), &incompatible()), DashboardPlan::Start);
+        for started_port in [None, Some(50_000)] {
+            assert_eq!(
+                plan(7878, started_port, &incompatible()),
+                DashboardPlan::Refuse("serves a snapshot".to_string()),
+                "{started_port:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_compatible_dashboard_is_opened_and_a_missing_one_started() {
+        for started_port in [None, Some(7878)] {
+            assert_eq!(plan(7878, started_port, &compatible()), DashboardPlan::Open(7878));
+            assert_eq!(plan(7878, started_port, &ReuseDecision::StartNew), DashboardPlan::Start);
+        }
+    }
+
+    #[test]
+    fn a_dashboard_on_any_free_port_is_opened_again_and_not_replaced() {
+        let mut probed = None;
+        let opened = plan_dashboard(0, Some(50_000), |port| {
+            probed = Some(port);
+            compatible()
+        });
+        assert_eq!(opened, DashboardPlan::Open(50_000));
+        assert_eq!(probed, Some(50_000));
+
+        assert_eq!(plan(0, Some(50_000), &incompatible()), DashboardPlan::Start);
+        let first = plan_dashboard(0, None, |port| panic!("nothing to probe at {port}"));
+        assert_eq!(first, DashboardPlan::Start);
+    }
+
+    #[test]
+    fn a_free_port_can_be_bound() {
+        let port = free_port("").unwrap();
+        assert_ne!(port, 0);
+        TcpListener::bind(("127.0.0.1", port)).unwrap();
     }
 }

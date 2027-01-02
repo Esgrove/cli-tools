@@ -18,6 +18,10 @@ and the root `AGENTS.md` for the general workspace rules.
   (Quit exits the tray, stops the `filefind web` process the tray started, and leaves a running daemon intact).
 - Open Web UI probes the configured `[web]` loopback `/api/health` endpoint,
   reusing an active dashboard in the default browser or spawning the sibling `filefind web` process when none is listening.
+  The tray remembers the process it started and its port.
+  When that dashboard no longer fits the daemon, as after the daemon started or stopped, it is replaced.
+  A dashboard of anything else that does not fit is an error.
+  With `port = 0` the tray picks the free port itself, so the next click finds the dashboard again.
 - The tooltip shows the indexed file and directory counts.
 - Platform event loops:
   main-thread `AppKit` accessory app on macOS (event loop initialized before status item creation),
