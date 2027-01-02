@@ -14,6 +14,7 @@ and the root `AGENTS.md` for the general workspace rules.
 - `mft.rs` - NTFS MFT reading
 - `path_cache.rs` - Directory path cache keyed by MFT reference, with a sorted path index for subtree updates
 - `pruner.rs` - Database pruning for stale entries
+- `scan_schedule.rs` - Choosing when the running daemon scans and why, with the time as an argument
 - `scanner.rs` - File scanning with MFT reads and directory walking
 - `usn.rs` - USN journal monitoring
 - `usn_buffer.rs` - The `UsnRecord` parser and bounds checked readers for raw USN record buffers,
@@ -51,6 +52,9 @@ and the root `AGENTS.md` for the general workspace rules.
   since two disks can take turns on one letter.
   A drive that gets a monitor while walk volumes are still stored for it is scanned at startup,
   which replaces them with the volume of the drive.
+- A drive whose journal fails while its volume is not mounted loses its monitor and gets no recovery scan.
+  The daemon checks at the retry interval whether the drive is back,
+  and starts the monitor again from the stored bookmark.
 
 ## Batched index writes
 

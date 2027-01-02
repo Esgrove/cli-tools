@@ -136,7 +136,7 @@ puts the old monitor back, sets `recovery_pending`, and returns an error (lines 
 Every retry does the same.
 The one unverified step is that a journal read fails once the volume is gone.
 
-- [ ] **2.1** `filefind-daemon: stop recovering a drive that is gone`
+- [x] **2.1** `filefind-daemon: stop recovering a drive that is gone`
 
   Tests: a monitor whose drive is no longer among the mounted volumes is dropped,
   the drive leaves `failed_usn_drives`, `recovery_pending` stays clear, and no scan is requested for it.

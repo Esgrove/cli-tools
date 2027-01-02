@@ -694,49 +694,56 @@ impl<'a> DirectoryPathMemo<'a> {
 /// since that call blocks for the network timeout on a disconnected mapping.
 #[cfg(windows)]
 pub fn detect_ntfs_volumes() -> Vec<char> {
-    let mut volumes = Vec::new();
-
-    for letter in 'A'..='Z' {
-        let drive_path = format!("{letter}:\\");
-        if cli_tools_common::is_network_path(std::path::Path::new(&drive_path)) {
-            continue;
-        }
-
-        let root_path: Vec<u16> = drive_path.encode_utf16().chain(std::iter::once(0)).collect();
-
-        let mut fs_name_buffer = [0u16; 256];
-
-        let success = unsafe {
-            GetVolumeInformationW(
-                PCWSTR(root_path.as_ptr()),
-                None,
-                None,
-                None,
-                None,
-                Some(&mut fs_name_buffer),
-            )
-            .is_ok()
-        };
-
-        if success {
-            let fs_name = String::from_utf16_lossy(&fs_name_buffer)
-                .trim_end_matches('\0')
-                .to_uppercase();
-
-            if is_local_ntfs(&fs_name, false) {
-                debug!("Detected local NTFS volume: {letter}:");
-                volumes.push(letter);
-            }
-        }
-    }
-
-    volumes
+    ('A'..='Z').filter(|&letter| has_ntfs_volume(letter)).collect()
 }
 
 /// Detect all available NTFS volumes (non-Windows stub).
 #[cfg(not(windows))]
 pub const fn detect_ntfs_volumes() -> Vec<char> {
     Vec::new()
+}
+
+/// Whether a local NTFS volume is mounted at `drive_letter`.
+#[cfg(windows)]
+pub fn has_ntfs_volume(drive_letter: char) -> bool {
+    let drive_path = format!("{drive_letter}:\\");
+    if cli_tools_common::is_network_path(std::path::Path::new(&drive_path)) {
+        return false;
+    }
+
+    let root_path: Vec<u16> = drive_path.encode_utf16().chain(std::iter::once(0)).collect();
+
+    let mut fs_name_buffer = [0u16; 256];
+
+    let success = unsafe {
+        GetVolumeInformationW(
+            PCWSTR(root_path.as_ptr()),
+            None,
+            None,
+            None,
+            None,
+            Some(&mut fs_name_buffer),
+        )
+        .is_ok()
+    };
+    if !success {
+        return false;
+    }
+
+    let fs_name = String::from_utf16_lossy(&fs_name_buffer)
+        .trim_end_matches('\0')
+        .to_uppercase();
+    let is_ntfs = is_local_ntfs(&fs_name, false);
+    if is_ntfs {
+        debug!("Detected local NTFS volume: {drive_letter}:");
+    }
+    is_ntfs
+}
+
+/// Whether a local NTFS volume is mounted at `drive_letter` (non-Windows stub).
+#[cfg(not(windows))]
+pub const fn has_ntfs_volume(_drive_letter: char) -> bool {
+    false
 }
 
 /// Read the serial number and the label of the NTFS volume mounted at `drive_letter`.

@@ -5,7 +5,7 @@
 //! - Background monitoring of file changes via USN Journal (NTFS) and file watcher
 //! - Coordinating updates to the database based on file changes
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -23,9 +23,10 @@ use tracing::{debug, error, info, trace, warn};
 
 use crate::change_batch::{ChangeBatch, ChangeBatchLimits};
 use crate::ipc_server::{EmbeddedDaemonControl, IpcServerState, IpcToDaemon, spawn_ipc_server_with_control};
-use crate::mft::{detect_ntfs_volumes, read_volume_info};
+use crate::mft::{detect_ntfs_volumes, has_ntfs_volume, read_volume_info};
 use crate::path_cache::{DirectoryCacheKey, DirectoryPathCache};
 use crate::pruner::prune_missing_entries;
+use crate::scan_schedule::{ScanConditions, ScanReason, ScanSchedule};
 use crate::scanner::run_configured_scan;
 use crate::usn::{UsnChange, UsnMonitor};
 use crate::watcher::FileWatcher;
@@ -102,11 +103,14 @@ pub struct Daemon {
     /// NTFS drives whose USN read or apply failed and must be reconciled before advancing again.
     failed_usn_drives: HashSet<char>,
 
+    /// NTFS drives whose monitor was dropped because their volume is not mounted.
+    absent_drives: BTreeSet<char>,
+
     /// Bounds on one write transaction of the journal and watcher changes.
     batch_limits: ChangeBatchLimits,
 
-    /// Last periodic reconciliation of watched paths.
-    last_periodic_scan: Instant,
+    /// When the next scan starts.
+    schedule: ScanSchedule,
 }
 
 /// Configuration for the daemon.
@@ -210,6 +214,7 @@ impl Daemon {
     #[must_use]
     pub fn new(config: Config, options: DaemonOptions) -> Self {
         let scope = IndexScope::from_daemon_config(&config.daemon);
+        let schedule = ScanSchedule::new(config.daemon.scan_interval_seconds, Instant::now());
         Self {
             state: DaemonState::Stopped,
             config,
@@ -230,8 +235,9 @@ impl Daemon {
             recovery_pending: false,
             unavailable_roots_pending: false,
             failed_usn_drives: HashSet::new(),
+            absent_drives: BTreeSet::new(),
             batch_limits: ChangeBatchLimits::default(),
-            last_periodic_scan: Instant::now(),
+            schedule,
         }
     }
 
@@ -377,7 +383,7 @@ impl Daemon {
                 self.recovery_pending = true;
             }
         }
-        self.last_periodic_scan = Instant::now();
+        self.schedule.record_scan(Instant::now());
 
         // Update monitored volumes count (USN volume monitors plus active watched roots).
         self.update_monitored_volumes_count();
@@ -460,47 +466,14 @@ impl Daemon {
             }
             // Observe any external database commits (for example CLI queue drains or direct writes) even while paused.
             self.sync_memory_index_if_stale();
-            let retry_interval = Duration::from_secs(self.config.daemon.scan_interval_seconds.clamp(5, 60));
-            let needs_recovery = self.recovery_pending || !self.failed_usn_drives.is_empty();
-            let needs_unavailable_retry = self.unavailable_roots_pending
-                || self
-                    .file_watcher
-                    .as_ref()
-                    .is_some_and(FileWatcher::has_unregistered_paths);
-
-            if live_failure || (needs_recovery && self.last_periodic_scan.elapsed() >= retry_interval) {
-                self.last_periodic_scan = Instant::now();
-                self.ipc_state.state.store(DaemonStateInfo::Scanning);
-                if let Err(error) = self.rescan_and_restart_usn(true).await {
-                    warn!("Recovery scan incomplete, will retry: {error:#}");
-                    self.recovery_pending = true;
-                }
-                self.ipc_state.state.store(DaemonStateInfo::Running);
-            } else if needs_unavailable_retry && self.last_periodic_scan.elapsed() >= retry_interval {
-                self.last_periodic_scan = Instant::now();
-                self.ipc_state.state.store(DaemonStateInfo::Scanning);
-                self.revive_watches();
-                if let Err(error) = self.rescan_and_restart_usn(false).await {
-                    warn!("Unavailable root retry failed, will retry: {error:#}");
-                    self.recovery_pending = true;
-                }
-                self.ipc_state.state.store(DaemonStateInfo::Running);
-            } else if !self.is_paused && self.file_watcher.is_some() {
-                let watcher_error = self.file_watcher.as_ref().is_some_and(FileWatcher::take_rescan_request);
-                let periodic = self.last_periodic_scan.elapsed()
-                    >= Duration::from_secs(self.config.daemon.scan_interval_seconds.max(1));
-                if watcher_error || periodic {
-                    self.last_periodic_scan = Instant::now();
-                    self.ipc_state.state.store(DaemonStateInfo::Scanning);
-                    if periodic {
-                        self.revive_watches();
-                    }
-                    if let Err(error) = self.rescan_and_restart_usn(false).await {
-                        warn!("Watched paths could not be reconciled: {error:#}");
-                        self.recovery_pending = true;
-                    }
-                    self.ipc_state.state.store(DaemonStateInfo::Running);
-                }
+            if !self.is_paused && !self.absent_drives.is_empty() && self.schedule.take_drive_check(Instant::now()) {
+                self.restore_absent_drives(has_ntfs_volume, Self::start_usn_monitor);
+            }
+            if let Some(reason) = self
+                .schedule
+                .next_scan(self.scan_conditions(live_failure), Instant::now())
+            {
+                self.run_scheduled_scan(reason).await;
             }
 
             // Sleep for the configured poll interval
@@ -586,6 +559,39 @@ impl Daemon {
         }
     }
 
+    /// What the schedule needs to know to choose the next scan.
+    fn scan_conditions(&self, live_failure: bool) -> ScanConditions {
+        let watcher = self.file_watcher.as_ref();
+        ScanConditions {
+            live_failure,
+            needs_recovery: self.recovery_pending || !self.failed_usn_drives.is_empty(),
+            has_unavailable_roots: self.unavailable_roots_pending
+                || watcher.is_some_and(FileWatcher::has_unregistered_paths),
+            is_paused: self.is_paused,
+            has_watcher: watcher.is_some(),
+            watcher_requests_scan: watcher.is_some_and(FileWatcher::is_rescan_requested),
+        }
+    }
+
+    /// Run the scan that the schedule chose.
+    async fn run_scheduled_scan(&mut self, reason: ScanReason) {
+        self.schedule.record_scan(Instant::now());
+        self.ipc_state.state.store(DaemonStateInfo::Scanning);
+        if matches!(reason, ScanReason::UnavailableRoots | ScanReason::Periodic) {
+            self.revive_watches();
+        }
+        if matches!(reason, ScanReason::WatcherRequest | ScanReason::Periodic)
+            && let Some(watcher) = &self.file_watcher
+        {
+            watcher.take_rescan_request();
+        }
+        if let Err(error) = self.rescan_and_restart_usn(reason == ScanReason::Recovery).await {
+            warn!("{reason:?} scan incomplete, will retry: {error:#}");
+            self.recovery_pending = true;
+        }
+        self.ipc_state.state.store(DaemonStateInfo::Running);
+    }
+
     /// Rescan configured paths, rebuild the directory path cache, and restart USN monitors.
     async fn rescan_and_restart_usn(&mut self, clean: bool) -> Result<()> {
         let mut scan_config = self.config.clone();
@@ -598,21 +604,7 @@ impl Daemon {
         } else {
             Ok(())
         };
-        let drives: Vec<char> = self.volume_monitors.keys().copied().collect();
-        let mut failed_monitors = 0usize;
-        for drive in drives {
-            let previous = self.volume_monitors.remove(&drive);
-            if let Err(error) = self.start_usn_monitor(drive) {
-                warn!("Could not restart USN monitor for {drive}: {error:#}");
-                failed_monitors += 1;
-                self.failed_usn_drives.insert(drive);
-                if let Some(monitor) = previous {
-                    self.volume_monitors.insert(drive, monitor);
-                }
-            } else {
-                self.failed_usn_drives.remove(&drive);
-            }
-        }
+        let mut failed_monitors = self.restart_usn_monitors(has_ntfs_volume, Self::start_usn_monitor);
         let non_ntfs_paths = self.get_non_ntfs_paths();
         // Keep a healthy file watcher alive across scans so events queued during the walk are retained and replayed,
         // and register any newly available roots on the existing watcher.
@@ -643,6 +635,80 @@ impl Daemon {
             anyhow::bail!("{failed_monitors} USN monitor(s) could not restart");
         }
         Ok(())
+    }
+
+    /// Start the monitor of every followed drive again after a scan, and return how many mounted drives failed.
+    ///
+    /// The previous monitor of a mounted drive stays when the new one does not start.
+    /// A drive that is not mounted loses its monitor, see [`Self::drop_absent_drives`].
+    fn restart_usn_monitors(
+        &mut self,
+        is_mounted: impl Fn(char) -> bool,
+        start_monitor: impl Fn(&mut Self, char) -> Result<()>,
+    ) -> usize {
+        let drives: BTreeSet<char> = self
+            .volume_monitors
+            .keys()
+            .chain(&self.failed_usn_drives)
+            .copied()
+            .collect();
+        for drive in drives {
+            let previous = self.volume_monitors.remove(&drive);
+            if let Err(error) = start_monitor(self, drive) {
+                warn!("Could not restart USN monitor for {drive}: {error:#}");
+                self.failed_usn_drives.insert(drive);
+                if let Some(monitor) = previous {
+                    self.volume_monitors.insert(drive, monitor);
+                }
+            } else {
+                self.failed_usn_drives.remove(&drive);
+            }
+        }
+        self.drop_absent_drives(is_mounted);
+        self.failed_usn_drives.len()
+    }
+
+    /// Stop following the failed drives that are not mounted, since no scan can recover them.
+    ///
+    /// Their stored bookmark stays, so the journal covers the gap once the drive is back.
+    fn drop_absent_drives(&mut self, is_mounted: impl Fn(char) -> bool) {
+        let absent: Vec<char> = self
+            .failed_usn_drives
+            .iter()
+            .copied()
+            .filter(|&drive| !is_mounted(drive))
+            .collect();
+        for drive in absent {
+            warn!("{drive}: is not mounted, its changes are followed again once it is back");
+            self.failed_usn_drives.remove(&drive);
+            self.volume_monitors.remove(&drive);
+            self.absent_drives.insert(drive);
+        }
+    }
+
+    /// Start the monitors of the absent drives that are mounted again, from their stored bookmarks.
+    ///
+    /// A drive whose monitor does not start is mounted and failed, so it gets a recovery scan.
+    fn restore_absent_drives(
+        &mut self,
+        is_mounted: impl Fn(char) -> bool,
+        start_monitor: impl Fn(&mut Self, char) -> Result<()>,
+    ) {
+        let returned: Vec<char> = self
+            .absent_drives
+            .iter()
+            .copied()
+            .filter(|&drive| is_mounted(drive))
+            .collect();
+        for drive in returned {
+            info!("{drive}: is back");
+            self.absent_drives.remove(&drive);
+            if let Err(error) = start_monitor(self, drive) {
+                warn!("Could not start USN monitor for {drive}: {error:#}");
+                self.failed_usn_drives.insert(drive);
+            }
+        }
+        self.update_monitored_volumes_count();
     }
 
     /// Check if an initial scan should be performed.
@@ -798,16 +864,22 @@ impl Daemon {
         self.non_ntfs_paths_for(&detect_ntfs_volumes())
     }
 
-    /// The configured or auto-detected paths that no running USN monitor covers,
+    /// The configured or auto-detected paths that no USN monitor covers, now or once its drive is back,
     /// using `detected_ntfs` as the fallback drive list when no paths are configured.
     fn non_ntfs_paths_for(&self, detected_ntfs: &[char]) -> Vec<PathBuf> {
-        let monitored_drives: Vec<char> = self.volume_monitors.keys().copied().collect();
+        let monitored_drives: Vec<char> = self
+            .volume_monitors
+            .keys()
+            .chain(&self.absent_drives)
+            .copied()
+            .collect();
         paths_without_journal_for(&self.config.daemon.paths, detected_ntfs, &monitored_drives)
     }
 
-    /// Process any pending file changes from healthy monitors.
+    /// Process any pending file changes from healthy monitors, and return whether a scan must recover lost ones.
     fn process_changes(&mut self) -> bool {
         self.apply_drained_directory_changes();
+        let waiting_drives = self.failed_usn_drives.clone();
 
         // Collect raw USN changes first to avoid borrow issues, skipping drives already awaiting recovery.
         let mut raw_changes: Vec<DriveUsnBatch> = Vec::new();
@@ -838,13 +910,12 @@ impl Daemon {
             }
         }
 
-        let mut needs_rescan = !read_failed_drives.is_empty();
-        for drive in read_failed_drives {
-            self.failed_usn_drives.insert(drive);
-        }
+        self.failed_usn_drives.extend(read_failed_drives);
 
         // Now process the collected changes independently per drive (no longer borrowing volume_monitors).
-        needs_rescan |= self.apply_usn_batches(raw_changes, false);
+        self.apply_usn_batches(raw_changes, false);
+        self.drop_absent_drives(has_ntfs_volume);
+        let mut needs_rescan = !self.failed_usn_drives.is_subset(&waiting_drives);
         let watcher_failed = self.process_watcher_events();
         if watcher_failed {
             self.recovery_pending = true;
@@ -6146,5 +6217,116 @@ mod test_journal_volumes {
 
         fs::remove_file(temp.path().join("b.txt")).unwrap();
         assert_eq!(poll("delete", &[("b.txt", DELETE)]), []);
+    }
+}
+
+#[cfg(test)]
+mod test_absent_drives {
+    use super::*;
+
+    /// A daemon that follows "D:" with a stored bookmark and a failed read.
+    fn daemon_with_failed_drive() -> Daemon {
+        let mut config = Config::default();
+        config.daemon.paths = vec!["D:".into()];
+        let mut daemon = Daemon::new(config, DaemonOptions::default());
+        let database = Database::open_in_memory().unwrap();
+        let volume_id = database
+            .upsert_volume(&IndexedVolume::new("SERIAL".into(), "D:".into(), VolumeType::Ntfs))
+            .unwrap();
+        database.update_volume_usn(volume_id, 700).unwrap();
+        daemon.database = Some(Arc::new(database));
+        start_from_bookmark(&mut daemon, 'D').unwrap();
+        daemon.failed_usn_drives.insert('D');
+        daemon
+    }
+
+    /// Start a monitor without a journal from the bookmark of the stored volume.
+    fn start_from_bookmark(daemon: &mut Daemon, drive: char) -> Result<()> {
+        let volume = daemon.mounted_volume("SERIAL")?.context("no volume")?;
+        daemon.volume_monitors.insert(
+            drive,
+            VolumeMonitor {
+                usn_monitor: None,
+                volume_id: volume.id,
+                last_usn: volume.last_usn.unwrap_or(0),
+            },
+        );
+        Ok(())
+    }
+
+    fn fail_to_start(_: &mut Daemon, _: char) -> Result<()> {
+        anyhow::bail!("no volume")
+    }
+
+    fn next_scan_after_an_hour(daemon: &Daemon) -> Option<ScanReason> {
+        daemon.schedule.next_scan(
+            daemon.scan_conditions(false),
+            Instant::now() + Duration::from_secs(3600),
+        )
+    }
+
+    #[test]
+    fn failed_drive_that_is_gone_is_dropped_without_a_scan() {
+        let mut daemon = daemon_with_failed_drive();
+
+        daemon.drop_absent_drives(|_| false);
+
+        assert!(daemon.volume_monitors.is_empty());
+        assert!(daemon.failed_usn_drives.is_empty());
+        assert!(!daemon.recovery_pending);
+        assert_eq!(next_scan_after_an_hour(&daemon), None);
+        // The journal covers the drive once it is back, so the watcher does not take its path over.
+        assert_eq!(daemon.non_ntfs_paths_for(&[]), Vec::<PathBuf>::new());
+    }
+
+    #[test]
+    fn drive_that_goes_away_during_a_scan_does_not_fail_the_scan() {
+        let mut daemon = daemon_with_failed_drive();
+
+        assert_eq!(daemon.restart_usn_monitors(|_| false, fail_to_start), 0);
+
+        assert!(daemon.volume_monitors.is_empty());
+        assert_eq!(next_scan_after_an_hour(&daemon), None);
+    }
+
+    #[test]
+    fn mounted_drive_that_fails_keeps_its_recovery_scan() {
+        let mut daemon = daemon_with_failed_drive();
+
+        daemon.drop_absent_drives(|_| true);
+        assert_eq!(next_scan_after_an_hour(&daemon), Some(ScanReason::Recovery));
+
+        assert_eq!(daemon.restart_usn_monitors(|_| true, fail_to_start), 1);
+        assert_eq!(daemon.volume_monitors[&'D'].last_usn, 700);
+        assert_eq!(next_scan_after_an_hour(&daemon), Some(ScanReason::Recovery));
+
+        assert_eq!(daemon.restart_usn_monitors(|_| true, start_from_bookmark), 0);
+        assert_eq!(next_scan_after_an_hour(&daemon), None);
+    }
+
+    #[test]
+    fn drive_that_is_back_continues_from_its_bookmark() {
+        let mut daemon = daemon_with_failed_drive();
+        daemon.drop_absent_drives(|_| false);
+
+        daemon.restore_absent_drives(|_| false, start_from_bookmark);
+        assert!(daemon.volume_monitors.is_empty());
+
+        daemon.restore_absent_drives(|_| true, start_from_bookmark);
+        assert_eq!(daemon.volume_monitors[&'D'].last_usn, 700);
+        assert!(daemon.absent_drives.is_empty());
+        assert_eq!(next_scan_after_an_hour(&daemon), None);
+    }
+
+    #[test]
+    fn drive_that_is_back_without_a_journal_gets_a_recovery_scan() {
+        let mut daemon = daemon_with_failed_drive();
+        daemon.drop_absent_drives(|_| false);
+
+        daemon.restore_absent_drives(|_| true, fail_to_start);
+
+        assert_eq!(next_scan_after_an_hour(&daemon), Some(ScanReason::Recovery));
+        assert_eq!(daemon.restart_usn_monitors(|_| true, start_from_bookmark), 0);
+        assert!(daemon.failed_usn_drives.is_empty());
     }
 }

@@ -9,6 +9,7 @@ mod ipc_server;
 mod mft;
 mod path_cache;
 mod pruner;
+mod scan_schedule;
 mod scanner;
 #[cfg(test)]
 mod test_fixtures;

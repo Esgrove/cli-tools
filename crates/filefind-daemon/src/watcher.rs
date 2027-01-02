@@ -264,6 +264,12 @@ impl FileWatcher {
         self.rescan_needed.store(true, Ordering::Release);
     }
 
+    /// Return whether the watcher reported potentially missed changes, keeping the request.
+    #[must_use]
+    pub fn is_rescan_requested(&self) -> bool {
+        self.rescan_needed.load(Ordering::Acquire)
+    }
+
     /// Return whether the watcher reported potentially missed changes since the last check.
     pub fn take_rescan_request(&self) -> bool {
         self.rescan_needed.swap(false, Ordering::AcqRel)
