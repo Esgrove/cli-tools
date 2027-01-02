@@ -5,8 +5,9 @@
 //! A job that started shows its files with their states, of which only the visible ones are read.
 
 use std::ops::Range;
+use std::path::Path;
 
-use cli_tools_common::{format_size, path_to_filename_string};
+use cli_tools_common::format_size;
 use cli_tools_filemove::{FileOutcome, JobCommand, JobFile, JobFileState, JobId, JobQueue, PlannedFile};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
@@ -21,6 +22,7 @@ use gpui_kit::{
 
 use crate::app::AppView;
 use crate::control_ids::{COPY_PROBLEMS, ONLY_PROBLEMS, REMOVE_FILE, file_cell, of_job};
+use crate::job_paths::JobPaths;
 use crate::text_tooltip::whole_text;
 use crate::theme::{color, palette};
 
@@ -53,6 +55,8 @@ pub struct FileDelegate {
     queue: JobQueue,
     /// The job.
     job: JobId,
+    /// The directories that the shown paths are relative to.
+    paths: JobPaths,
     /// Runs the commands.
     view: WeakEntity<AppView>,
     /// What is shown.
@@ -63,6 +67,18 @@ pub struct FileDelegate {
     revision: Option<u64>,
     /// The rows on the screen.
     visible: Range<usize>,
+}
+
+/// What a row shows of its file.
+struct ShownFile<'a> {
+    /// Absolute path of the source.
+    source: &'a Path,
+    /// Absolute path of the target.
+    target: &'a Path,
+    /// Size in bytes.
+    size: u64,
+    /// What happens to it, once the job started.
+    state: Option<&'a JobFileState>,
 }
 
 /// The files that the table shows.
@@ -95,9 +111,11 @@ enum FileColumn {
 impl FileTable {
     /// Open the list of a job.
     pub fn new(job: JobId, queue: JobQueue, window: &mut Window, cx: &mut Context<AppView>) -> Self {
+        let paths = queue.transfer_job(job).map_or_default(|job| JobPaths::new(&job));
         let delegate = FileDelegate {
             queue,
             job,
+            paths,
             view: cx.weak_entity(),
             rows: FileRows::Planning,
             only_problems: false,
@@ -235,24 +253,58 @@ impl FileDelegate {
         };
     }
 
-    /// The text of a cell.
+    /// The text of a cell, with paths relative to the directories of the job.
     fn text(&self, row: usize, column: FileColumn) -> String {
-        match &self.rows {
-            FileRows::Planning => String::new(),
-            FileRows::Planned(files) => files.get(row).map_or_else(String::new, |file| match column {
-                FileColumn::Name => path_to_filename_string(&file.source),
-                FileColumn::Size => format_size(file.size),
-                FileColumn::Target => file.target.display().to_string(),
-                FileColumn::State | FileColumn::Remove => String::new(),
-            }),
-            FileRows::Started { .. } => self.started_file(row).map_or_else(String::new, |file| match column {
-                FileColumn::Name => path_to_filename_string(&file.source),
-                FileColumn::Size => format_size(file.size),
-                FileColumn::State => describe_state(&file.state),
-                FileColumn::Target => file.target.display().to_string(),
-                FileColumn::Remove => String::new(),
-            }),
+        self.describe(
+            row,
+            column,
+            |source| self.paths.describe_source(source),
+            |target| self.paths.describe_target(target),
+        )
+    }
+
+    /// The text of a cell with nothing left out.
+    fn full_text(&self, row: usize, column: FileColumn) -> String {
+        let absolute = |path: &Path| path.display().to_string();
+        self.describe(row, column, absolute, absolute)
+    }
+
+    /// The text of a cell, with its path written by one of the functions.
+    fn describe(
+        &self,
+        row: usize,
+        column: FileColumn,
+        source: impl FnOnce(&Path) -> String,
+        target: impl FnOnce(&Path) -> String,
+    ) -> String {
+        let Some(file) = self.file(row) else {
+            return String::new();
+        };
+        match column {
+            FileColumn::Name => source(file.source),
+            FileColumn::Size => format_size(file.size),
+            FileColumn::State => file.state.map_or_default(describe_state),
+            FileColumn::Target => target(file.target),
+            FileColumn::Remove => String::new(),
         }
+    }
+
+    /// The file of a row, whether its job started or not.
+    fn file(&self, row: usize) -> Option<ShownFile<'_>> {
+        if let FileRows::Planned(files) = &self.rows {
+            return files.get(row).map(|file| ShownFile {
+                source: &file.source,
+                target: &file.target,
+                size: file.size,
+                state: None,
+            });
+        }
+        self.started_file(row).map(|file| ShownFile {
+            source: &file.source,
+            target: &file.target,
+            size: file.size,
+            state: Some(&file.state),
+        })
     }
 
     /// The file of a row, if it was read.
@@ -352,7 +404,9 @@ impl TableDelegate for FileDelegate {
             .aria_label(text.clone())
             .test_support()
             .truncate()
-            .when(!text.is_empty(), |cell| cell.tooltip(whole_text(text.clone())))
+            .when(!text.is_empty(), |cell| {
+                cell.tooltip(whole_text(self.full_text(row, *column).into()))
+            })
             .when(*column == FileColumn::State && self.is_problem(row), |cell| {
                 cell.text_color(color(palette(cx).warning))
             })

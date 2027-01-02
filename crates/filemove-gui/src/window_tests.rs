@@ -6,13 +6,15 @@
 )]
 
 use std::num::NonZeroUsize;
+use std::path::Path;
 use std::rc::Rc;
 use std::time::Duration;
 
 use cli_tools_common::load_user_config_section_at;
 use cli_tools_filemove::config::{CONFIG_SECTION, CloseButton, FilemoveConfig};
 use cli_tools_filemove::{
-    DriveType, FileOutcome, JobCommand, JobFileState, JobId, JobState, VerifyMode, WaitReason, WindowRequest,
+    DriveType, FileOutcome, JobCommand, JobFileState, JobId, JobState, Operation, TransferJob, VerifyMode, WaitReason,
+    WindowRequest,
 };
 #[cfg(windows)]
 use cli_tools_filemove::{config::BypassKey, explorer::ExplorerScope, test_support::TemporaryExplorer};
@@ -267,6 +269,16 @@ fn cell(window: &Window, row: usize, column: usize) -> Option<String> {
     cell.label().map(ToString::to_string)
 }
 
+/// The text of the tooltip that shows when the pointer rests.
+fn tooltip(fixture: &Fixture, cx: &mut TestAppContext) -> Option<String> {
+    cx.executor().advance_clock(TOOLTIP_DELAY);
+    cx.run_until_parked();
+    fixture.drive(cx, |window, cx| {
+        window.render_frame(cx);
+        window.try_find(WHOLE_TEXT)?.label().map(ToString::to_string)
+    })
+}
+
 #[gpui_kit::test]
 async fn a_file_is_removed_from_a_waiting_job(cx: &mut TestAppContext) {
     let (fixture, gate) = Fixture::with_one_job_at_a_time(cx);
@@ -313,6 +325,40 @@ async fn the_file_list_can_show_only_the_problems(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+async fn files_with_the_same_name_are_told_apart(cx: &mut TestAppContext) {
+    let fixture = Fixture::new(cx);
+    for directory in ["monday", "tuesday"] {
+        fixture
+            .tree
+            .file_with(&format!("clips/{directory}/intro.txt"), directory);
+    }
+    let clips = fixture.tree.join("clips");
+    let job = TransferJob::new(
+        Operation::Copy,
+        [clips.clone()],
+        &fixture.tree.join("to"),
+        fixture.queue.config().transfer_options(),
+    );
+    let id = fixture.queue.submit(job.unwrap()).unwrap();
+    fixture.wait_for_state(cx, id, JobState::Finished).await;
+    fixture.drive(cx, |window, cx| window.click(of_job(FILES, id), cx));
+    let (mut sources, mut targets) = fixture.drive(cx, |window, _| {
+        let column = |column| [0, 1].map(|row| cell(window, row, column).unwrap());
+        (column(0), column(3))
+    });
+    sources.sort();
+    targets.sort();
+    let below = |directory: &str| ["monday", "tuesday"].map(|day| Path::new(directory).join(day).join("intro.txt"));
+    assert_eq!(sources, below("").map(|path| path.display().to_string()));
+    assert_eq!(targets, below("clips").map(|path| path.display().to_string()));
+
+    // The tooltip has the whole path.
+    fixture.drive(cx, |window, cx| window.hover(file_cell(0, 0), cx));
+    let tooltip = tooltip(&fixture, cx).unwrap();
+    assert!(tooltip.starts_with(&clips.display().to_string()), "{tooltip}");
+}
+
+#[gpui_kit::test]
 async fn the_reason_of_a_failed_file_is_shown_and_copied(cx: &mut TestAppContext) {
     let fixture = Fixture::new(cx);
     fixture.tree.dir("to/two.txt");
@@ -326,13 +372,7 @@ async fn the_reason_of_a_failed_file_is_shown_and_copied(cx: &mut TestAppContext
     };
 
     fixture.drive(cx, |window, cx| window.hover(file_cell(0, 2), cx));
-    cx.executor().advance_clock(TOOLTIP_DELAY);
-    cx.run_until_parked();
-    let tooltip = fixture.drive(cx, |window, cx| {
-        window.render_frame(cx);
-        window.find(WHOLE_TEXT).label().map(ToString::to_string)
-    });
-    assert_eq!(tooltip, Some(format!("Failed: {reason}")));
+    assert_eq!(tooltip(&fixture, cx), Some(format!("Failed: {reason}")));
 
     fixture.drive(cx, |window, cx| window.click(of_job(COPY_PROBLEMS, id), cx));
     let copied = cx.read_from_clipboard().and_then(|item| item.text()).unwrap();

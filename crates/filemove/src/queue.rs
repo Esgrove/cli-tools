@@ -447,6 +447,14 @@ impl JobQueue {
             .collect()
     }
 
+    /// What a job transfers.
+    ///
+    /// # Errors
+    /// Returns an error if there is no such job.
+    pub fn transfer_job(&self, id: JobId) -> Result<Arc<TransferJob>> {
+        Ok(Arc::clone(&self.shared.lock().job(id)?.job))
+    }
+
     /// Number of files that a job started so far.
     ///
     /// # Errors

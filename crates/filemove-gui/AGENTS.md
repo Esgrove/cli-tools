@@ -13,6 +13,7 @@ See the root `AGENTS.md` for the general workspace rules, and `/update-gpui-kit`
 - `overall.rs` - The progress of all jobs together, for the title bar and the taskbar button
 - `taskbar.rs` - The progress on the taskbar button, which only Windows has
 - `job_row.rs` - What a row of the job list shows, with its formatters and speed history, without any drawing
+- `job_paths.rs` - The paths in the file list, relative to the directories of the job, without any drawing
 - `job_list.rs` - Drawing the rows of the job list
 - `job_controls.rs` - The buttons and the options of a job
 - `file_table.rs` - The files of one job as a table below its row

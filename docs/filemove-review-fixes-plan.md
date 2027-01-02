@@ -223,7 +223,7 @@ Update `crates/filemove-gui/README.md` in the task that changes keys or adds a w
   Test: a job with a failing file. The tooltip text of its state cell is the whole reason,
   and the copied text names the source and the reason.
 
-- [ ] **4.3** `filemove-gui: tell files with the same name apart`
+- [x] **4.3** `filemove-gui: tell files with the same name apart`
 
   The File column shows only the file name, and the Target column truncates the end of an absolute path.
   Files with one name in different directories look the same.
@@ -233,6 +233,9 @@ Update `crates/filemove-gui/README.md` in the task that changes keys or adds a w
   Put the relative path logic in a function without drawing,
   next to the formatters in `job_row.rs` or in `file_table.rs`,
   with unit tests for a nested file, a file that is a source, and a retried job whose relative target is deep.
+
+  Done in `job_paths.rs`. `JobStatus` names only the first source,
+  so `JobQueue::transfer_job` in `crates/filemove` gives the window all of them.
 
 #### Then: what is missing
 
