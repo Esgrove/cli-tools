@@ -149,6 +149,9 @@ User configuration is read from `~/.config/filefind.toml`,
 or from the file the `FILEFIND_CONFIG` environment variable names.
 `FILEFIND_DB` overrides the index database path.
 Tool tests set it, and `FILEFIND_CONFIG` to a missing file, so they never touch the user's real index.
+A file that cannot be read or parsed is an error in the daemon and the CLI,
+and a warning that the queue and the index reads return, which then touch no index.
+Only the tray falls back to the defaults.
 See `filefind.toml` in the repo root for an example.
 Remember to update the example config file when adding new config options.
 

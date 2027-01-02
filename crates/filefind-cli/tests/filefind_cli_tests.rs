@@ -877,3 +877,19 @@ fn web_subcommand_binds_ephemeral_port_when_port_zero_requested() {
         Some(filefind_common::database_identity(&db).as_str())
     );
 }
+
+#[test]
+fn malformed_config_stops_the_run_with_the_file_and_the_problem() {
+    let harness = CliHarness::new();
+    harness.write_config("[daemon\npaths = 1");
+
+    let output = harness.run(&["stats"]);
+
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("Failed to parse config file"), "{stderr}");
+    assert!(
+        stderr.contains(harness.config_path.to_string_lossy().as_ref()),
+        "{stderr}"
+    );
+}

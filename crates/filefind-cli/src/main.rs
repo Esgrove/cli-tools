@@ -212,7 +212,7 @@ fn main() -> Result<()> {
     }
 
     // Build the final config from user config and CLI args
-    let user_config = UserConfig::load();
+    let user_config = UserConfig::load_strict()?;
     let config = CliConfig::from_args_with_config(args, &user_config)?;
 
     if !config.color {

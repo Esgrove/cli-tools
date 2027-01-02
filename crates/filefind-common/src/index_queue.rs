@@ -37,9 +37,11 @@ pub struct DrainReport {
 /// Tools call this once after a run instead of applying the changes themselves.
 /// It returns no warnings when there are no changes or no index database, and never creates the database.
 /// Index problems never fail the tool, they only come back as warnings.
+/// A config file that cannot be read is such a problem, and nothing is queued then,
+/// since the index it names is not known.
 #[must_use]
 pub fn enqueue_default(changes: &[PathChange]) -> Vec<String> {
-    enqueue_with_config(&UserConfig::load(), changes, false)
+    enqueue_with_user_config(changes, false)
 }
 
 /// Queue a simultaneous batch of file moves for the user's filefind index and return the warnings to show.
@@ -47,7 +49,7 @@ pub fn enqueue_default(changes: &[PathChange]) -> Vec<String> {
 /// The moves apply together as one unit, so swaps and chains of renames keep each entry with its file.
 #[must_use]
 pub fn enqueue_default_simultaneous_file_moves(changes: &[PathChange]) -> Vec<String> {
-    enqueue_with_config(&UserConfig::load(), changes, true)
+    enqueue_with_user_config(changes, true)
 }
 
 /// Queue `changes` as one batch in `database`, returning a warning for each change that cannot be stored.
@@ -186,6 +188,17 @@ fn path_change_from_stored(stored: StoredPendingChange) -> PathChange {
             size,
             modified: modified_time.and_then(unix_to_system_time),
         },
+    }
+}
+
+/// Queue `changes` in the index that the user's filefind config names and return the warnings to show.
+fn enqueue_with_user_config(changes: &[PathChange], simultaneous: bool) -> Vec<String> {
+    if changes.is_empty() {
+        return Vec::new();
+    }
+    match UserConfig::load_strict() {
+        Ok(config) => enqueue_with_config(&config, changes, simultaneous),
+        Err(error) => vec![format!("{error:#}")],
     }
 }
 

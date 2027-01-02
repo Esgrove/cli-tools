@@ -34,12 +34,21 @@ pub struct IndexedFiles {
 ///
 /// Loads the filefind config, which `FILEFIND_CONFIG` and `FILEFIND_DB` can redirect,
 /// and reads the index it names with [`read_index_files_with_config`].
+/// When the config file cannot be read, every root is uncovered and the problem is a warning.
 ///
 /// # Errors
 /// Returns an error if the index database does not exist, cannot be opened or read,
-/// or a root is not valid UTF-8.
+/// a root is not valid UTF-8, or the config file cannot be read and there are no roots to walk instead.
 pub fn read_default_index_files(roots: &[PathBuf]) -> Result<IndexedFiles> {
-    read_index_files_with_config(&UserConfig::load(), roots)
+    match UserConfig::load_strict() {
+        Ok(config) => read_index_files_with_config(&config, roots),
+        Err(error) if roots.is_empty() => Err(error),
+        Err(error) => Ok(IndexedFiles {
+            files: Vec::new(),
+            uncovered_roots: roots.to_vec(),
+            warnings: vec![format!("{error:#}")],
+        }),
+    }
 }
 
 /// Read the files below `roots` from the index database that `config` names.
@@ -564,6 +573,89 @@ mod test_read_default_index_files {
         match read_default_index_files(&[]) {
             Ok(indexed) => println!("indexed files: {}", indexed.files.len()),
             Err(error) => println!("index read error: {error:#}"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod test_unreadable_user_config {
+    use std::fs;
+    use std::process::Command;
+
+    use cli_tools_common::PathChange;
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::config::{CONFIG_PATH_ENV, DATABASE_PATH_ENV};
+    use crate::index_queue::{enqueue_default, enqueue_default_simultaneous_file_moves, pending_count};
+
+    /// Environment variable that names the config file the child test runs with.
+    const CHILD_MARKER_ENV: &str = "FILEFIND_BROKEN_CONFIG_TEST_CHILD";
+
+    /// Full name of the child test, which uses the config and the index that the environment names.
+    const CHILD_TEST_NAME: &str = "index_read::test_unreadable_user_config::child_uses_the_environment_config";
+
+    /// Run the child test with `config` as the contents of the config file, or without one.
+    fn run_child(config: Option<&str>) {
+        let temp = TempDir::new().unwrap();
+        let config_path = temp.path().join("filefind.toml");
+        if let Some(config) = config {
+            fs::write(&config_path, config).unwrap();
+        }
+        let database_path = temp.path().join("filefind.redb");
+        drop(Database::open(&database_path).unwrap());
+
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", CHILD_TEST_NAME, "--ignored", "--test-threads=1"])
+            .env(CHILD_MARKER_ENV, "1")
+            .env(DATABASE_PATH_ENV, &database_path)
+            .env(CONFIG_PATH_ENV, &config_path)
+            .output()
+            .unwrap();
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{stdout}");
+        assert!(stdout.contains("1 passed"), "the child test did not run: {stdout}");
+        let queued = pending_count(&Database::open(&database_path).unwrap()).unwrap();
+        assert_eq!(queued, if config.is_some() { 0 } else { 2 });
+    }
+
+    #[test]
+    fn a_broken_config_is_a_warning_and_touches_no_index() {
+        run_child(Some("[daemon\npaths = 1"));
+    }
+
+    #[test]
+    fn a_missing_config_gives_the_defaults_without_a_warning() {
+        run_child(None);
+    }
+
+    #[test]
+    #[ignore = "runs only as the child process of the other tests in this module"]
+    fn child_uses_the_environment_config() {
+        if std::env::var_os(CHILD_MARKER_ENV).is_none() {
+            return;
+        }
+        let config_path = PathBuf::from(std::env::var_os(CONFIG_PATH_ENV).unwrap());
+        let root = config_path.parent().unwrap().to_path_buf();
+        let changes = [PathChange::moved_file(root.join("old.txt"), root.join("new.txt"))];
+        let warnings = [
+            enqueue_default(&changes),
+            enqueue_default_simultaneous_file_moves(&changes),
+        ];
+
+        if config_path.exists() {
+            let indexed = read_default_index_files(std::slice::from_ref(&root)).unwrap();
+            assert_eq!(indexed.files, Vec::new());
+            assert_eq!(indexed.uncovered_roots, [root]);
+            for warnings in warnings.iter().chain([&indexed.warnings]) {
+                assert_eq!(warnings.len(), 1, "{warnings:?}");
+                assert!(warnings[0].contains("filefind.toml"), "{warnings:?}");
+                assert!(warnings[0].contains("Failed to parse"), "{warnings:?}");
+            }
+            assert!(read_default_index_files(&[]).is_err());
+        } else {
+            assert_eq!(warnings, [Vec::<String>::new(), Vec::new()]);
         }
     }
 }

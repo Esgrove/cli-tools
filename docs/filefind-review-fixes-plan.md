@@ -646,7 +646,7 @@ The CLI and the tools that queue changes install no tracing subscriber, so nothi
 With a custom `database_path`, `filefind` then reads the default database
 and the tools stop queuing their changes, both without a message.
 
-- [ ] **7.2** `filefind-common: report a config file that cannot be read`
+- [x] **7.2** `filefind-common: report a config file that cannot be read`
 
   Tests:
 

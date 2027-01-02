@@ -99,9 +99,9 @@ impl IndexUpdater {
     /// Returns `None` when the index database does not exist, for example when filefind is not used.
     ///
     /// # Errors
-    /// Returns an error if the existing database cannot be opened.
+    /// Returns an error if an existing config file cannot be read, or the existing database cannot be opened.
     pub fn open_default() -> Result<Option<Self>> {
-        Self::open_with_config(&UserConfig::load())
+        Self::open_with_config(&UserConfig::load_strict()?)
     }
 
     /// Open the index database and the indexed paths named by `config`.
@@ -785,7 +785,10 @@ pub fn update_default_index(changes: &[PathChange]) -> Vec<String> {
     if changes.is_empty() {
         return Vec::new();
     }
-    update_index_with_config(&UserConfig::load(), changes)
+    match UserConfig::load_strict() {
+        Ok(config) => update_index_with_config(&config, changes),
+        Err(error) => vec![format!("{error:#}")],
+    }
 }
 
 /// Apply a simultaneous batch of file moves to the user's filefind index, when there is one,
@@ -795,7 +798,7 @@ pub fn update_default_index_simultaneous_file_moves(changes: &[PathChange]) -> V
     if changes.is_empty() {
         return Vec::new();
     }
-    match IndexUpdater::open_with_config(&UserConfig::load()) {
+    match IndexUpdater::open_default() {
         Ok(Some(updater)) => updater.apply_simultaneous_file_moves(changes).errors,
         Ok(None) => Vec::new(),
         Err(error) => vec![format!("{error:#}")],
