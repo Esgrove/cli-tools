@@ -16,3 +16,15 @@ Local HTTP and Server-Sent Events (SSE) web dashboard server for `filefind`.
 - **Structured HTTP behavior**: Typed `ApiError` JSON responses for extractor rejections and `404`/`405` fallbacks,
   `x-request-id` correlation headers, scoped request timeouts that leave SSE and file mutations unblocked,
   and SSE-aware bounded graceful shutdown (`SIGINT` and Unix `SIGTERM`).
+
+## Security
+
+The dashboard is meant for a computer with one user.
+
+- The token and the `Host` and `Origin` checks protect against websites in a browser,
+  and not against programs that run on the computer.
+  Any of them can read the token from the page and use it.
+- The dashboard inside the daemon trashes and moves files with the rights of the daemon,
+  which are administrator rights when the tray started it.
+- On a computer with several users or with programs that are not trusted,
+  leave `[web] enabled` off and use `filefind web`, which runs with the rights of the user who starts it.

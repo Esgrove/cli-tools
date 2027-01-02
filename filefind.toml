@@ -106,6 +106,13 @@ exclude_patterns = ["*.tmp", "~$*", "Thumbs.db", "*.parts"]
 [web]
 # Start the local web dashboard automatically inside filefindd when the daemon runs.
 # Can also be enabled per run with `filefindd start --web` or launched on demand with `filefind web`.
+#
+# The token and the Host and Origin checks of the dashboard protect against websites in a browser,
+# and not against programs that run on the computer.
+# The dashboard inside the daemon trashes and moves files with the rights of the daemon,
+# which are administrator rights when the tray started it.
+# On a computer with several users or with programs that are not trusted, leave this off and use `filefind web`,
+# which runs with the rights of the user who starts it.
 # enabled = false
 
 # Bind address for the local HTTP server. Keep this on loopback unless you intentionally expose it.

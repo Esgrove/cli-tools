@@ -996,7 +996,7 @@ Both items concern other accounts and other programs on the same computer.
   Fix: grant the access mask `0x12019b`, which is generic read and write without that right.
   `filemove` and `filemove-gui` use `IpcAccess::Owner` and are not affected. Run their tests anyway.
 
-- [ ] **14.2** `filefind-web: describe what a local process can do through the dashboard` (P2 by design)
+- [x] **14.2** `filefind-web: describe what a local process can do through the dashboard` (P2 by design)
 
   The CSRF token guards against browsers only.
   Any local process can read it from `GET /` and post a move or a trash without an `Origin` header

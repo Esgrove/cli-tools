@@ -15,6 +15,11 @@ Local HTTP/SSE dashboard library embedded in `filefindd` and hosted standalone b
   CSPRNG CSRF token validation, `CsrfGuard` and `MutationGuard` `FromRequestParts` extractors,
   the `Sec-Fetch-Site` check that refuses API requests from pages of other sites,
   shutdown watch channel, and UNC path mapping.
+  The token and the authority checks protect against websites in a browser,
+  and not against programs on the computer, which can read the token from the page.
+  The embedded dashboard trashes and moves files with the rights of the daemon,
+  which are administrator rights when the tray started it.
+  Where that is not acceptable, `[web] enabled` stays off and `filefind web` runs with the rights of its user.
 - `src/charts.rs` - Server-rendered inline SVG chart builders backed by `cli-tools-web`.
 - `src/actions.rs` - OS file reveal, gated trash, and gated verified moves with `ActiveLockStore`,
   which also refuse a directory while another tool holds a file inside it,
