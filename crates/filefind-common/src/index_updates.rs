@@ -714,21 +714,7 @@ impl IndexUpdater {
             return Ok(format!("{}{}", stored_source.directory, reported_destination.remainder));
         }
 
-        let mut ancestor_end = destination.rfind(['\\', '/']);
-        while let Some(end) = ancestor_end {
-            let Some(ancestor) = destination.get(..end) else {
-                break;
-            };
-            if ancestor.trim_matches(['\\', '/']).is_empty() {
-                break;
-            }
-            if let Some(stored_ancestor) = session.stored_directory_spelling(ancestor)? {
-                let remainder = destination.get(end..).unwrap_or_default();
-                return Ok(format!("{stored_ancestor}{remainder}"));
-            }
-            ancestor_end = ancestor.rfind(['\\', '/']);
-        }
-        Ok(destination)
+        Ok(session.spell_stored_directories(&destination)?.unwrap_or(destination))
     }
 
     /// Remove the entry indexed under another letter case of `destination`, when it names the same file on disk.

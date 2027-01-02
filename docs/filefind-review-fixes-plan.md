@@ -773,7 +773,7 @@ Subtree updates compare the stored paths exactly, so later renames and deletes o
 With `--force`, `reconcile_moved_file` looks the destination up by the exact key
 and misses the row in its stored spelling, so the file is indexed twice.
 
-- [ ] **10.1** `filefind-cli: keep the stored spelling of a mapped destination`
+- [x] **10.1** `filefind-cli: keep the stored spelling of a mapped destination`
 
   Tests in the mover tests, with a share stored as `\\NAS\Share`, which no test uses today:
 

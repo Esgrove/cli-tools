@@ -23,6 +23,7 @@ use super::{
     insert_files_until_error_in_tx, record_committed_revision,
 };
 use crate::scope::{IndexScope, VolumeMount, find_most_specific_volume};
+use crate::strip_prefix_ignore_case;
 use crate::types::{FileEntry, IndexedVolume, VolumeType};
 
 /// An open `redb` write transaction with cached volume metadata for batched index mutations.
@@ -205,6 +206,43 @@ impl DatabaseWriteSession {
             return Ok(Some(spelling));
         }
         unique_stored_path_ignoring_case(&folded_table, path)
+    }
+
+    /// Spell the directories of the Windows path `destination` the way the index stores the nearest one it knows.
+    ///
+    /// The final name is kept. Returns `None` when the index knows no directory above `destination`.
+    ///
+    /// # Errors
+    /// Returns an error if the files table or the folded path index cannot be read.
+    pub(crate) fn spell_stored_directories(&self, destination: &str) -> Result<Option<String>> {
+        let mut ancestor_end = destination.rfind(['\\', '/']);
+        while let Some(end) = ancestor_end {
+            let Some(ancestor) = destination.get(..end) else {
+                break;
+            };
+            if ancestor.trim_matches(['\\', '/']).is_empty() {
+                break;
+            }
+            if let Some(stored_ancestor) = self.stored_directory_spelling(ancestor)? {
+                let remainder = destination.get(end..).unwrap_or_default();
+                return Ok(Some(format!("{stored_ancestor}{remainder}")));
+            }
+            ancestor_end = ancestor.rfind(['\\', '/']);
+        }
+        Ok(None)
+    }
+
+    /// Spell the mount point of the volume of `destination` the way the volume stores it.
+    ///
+    /// Returns `None` when no indexed volume holds `destination` in the same separator style.
+    #[must_use]
+    pub(crate) fn spell_stored_mount_point(&self, destination: &str) -> Option<String> {
+        let volume = self.volume_for_path(destination)?;
+        let mount_point = volume.mount_point.trim_end_matches(['\\', '/']);
+        let remainder = strip_prefix_ignore_case(destination, &mount_point.to_lowercase())?;
+        remainder
+            .starts_with(['\\', '/'])
+            .then(|| format!("{mount_point}{remainder}"))
     }
 
     /// Return the one spelling of the Windows directory `path` that the entries indexed under it share,

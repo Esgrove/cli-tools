@@ -19,7 +19,9 @@ use anyhow::{Context, Result, bail};
 use colored::Colorize;
 use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
 
-use cli_tools_common::{file_reference, format_size, print_error, print_green, print_yellow};
+use cli_tools_common::{
+    file_reference, format_size, paths_refer_to_same_entry, print_error, print_green, print_yellow,
+};
 use cli_tools_db::locks::{ActiveLockStore, LockRefusal, lock_or_skip};
 use filefind_common::database::Database;
 use filefind_common::types::FileEntry;
@@ -58,6 +60,8 @@ struct DestinationTarget {
     key: String,
     /// Whether the destination stays within the configured index scope.
     in_scope: bool,
+    /// Entry of the file that is on disk at the destination, when the index spells its path differently from `key`.
+    replaced: Option<FileEntry>,
 }
 
 /// Bundles the parameters needed to execute a batch of file moves.
@@ -510,7 +514,14 @@ fn deduplicate_identical_file(
     fs::rename(source, &staged_source).map_err(|error| MoveError::Failed(error.into()))?;
 
     let reconciliation = if target.in_scope {
-        database.reconcile_identical_file(&file.full_path, &target.key, file_name)
+        // The destination file stays as it is, so its entry keeps its own spelling.
+        let (key, name) = target
+            .replaced
+            .as_ref()
+            .map_or((target.key.as_str(), file_name), |entry| {
+                (entry.full_path.as_str(), entry.name.as_str())
+            });
+        database.reconcile_identical_file(&file.full_path, key, name)
     } else {
         database.delete_file_by_path(&file.full_path)
     }
@@ -611,11 +622,35 @@ fn move_indexed_file(
 /// Resolve the database key and index-scope status for `destination`.
 fn resolve_destination_target(destination: &Path, context: &MoveContext<'_>) -> Result<DestinationTarget, MoveError> {
     let key = resolve_stored_destination_key(destination, context.path_mappings);
+    let key = context
+        .database
+        .stored_destination_spelling(&key)
+        .map_err(MoveError::Failed)?;
     let volume = context.database.get_volume_for_path(&key).map_err(MoveError::Failed)?;
     let in_scope = context
         .index_scope
         .is_included(&key, volume.as_ref().map(|entry| entry.mount_point.as_str()));
-    Ok(DestinationTarget { key, in_scope })
+    Ok(DestinationTarget {
+        key,
+        in_scope,
+        replaced: None,
+    })
+}
+
+/// Return the entry of the existing file at `destination` when the index stores it in another spelling than `key`.
+fn differently_spelled_entry(
+    destination: &Path,
+    key: &str,
+    source_key: &str,
+    database: &Database,
+) -> Result<Option<FileEntry>> {
+    let entry = database.get_file_by_path_ignoring_case(key)?;
+    Ok(entry.filter(|entry| {
+        entry.full_path != key
+            && entry.full_path != source_key
+            && !entry.is_directory
+            && paths_refer_to_same_entry(&destination.with_file_name(&entry.name), destination)
+    }))
 }
 
 /// Reconcile a moved file in `database`, or remove the source entry when `target` is outside scope.
@@ -640,6 +675,15 @@ fn reconcile_moved_entry(
     } else {
         None
     };
+    if let Some(replaced) = &target.replaced {
+        return database.reconcile_moved_file_over(
+            &file.full_path,
+            &target.key,
+            file_name,
+            &replaced.full_path,
+            reference,
+        );
+    }
     database.reconcile_moved_file(&file.full_path, &target.key, file_name, overwrite_existing, reference)
 }
 
@@ -657,6 +701,32 @@ fn is_indexed(path: &str, database: &Database) -> Result<bool, MoveError> {
 /// A destination outside the indexed paths has no entry, so the missing source entry is all there is.
 fn index_holds_move(target: &DestinationTarget, database: &Database) -> Result<bool> {
     Ok(!target.in_scope || database.get_file_by_path_ignoring_case(&target.key)?.is_some())
+}
+
+/// Refuse to replace a directory, and to move a symbolic link onto the file it points to.
+fn reject_unsafe_replacement(
+    source: &Path,
+    source_meta: &fs::Metadata,
+    destination: &Path,
+    destination_meta: &fs::Metadata,
+) -> Result<(), MoveError> {
+    if destination_meta.file_type().is_dir() {
+        return Err(MoveError::Failed(anyhow::anyhow!(
+            "Refusing to overwrite directory at destination: {}",
+            destination.display()
+        )));
+    }
+    if source_meta.file_type().is_symlink()
+        && !destination_meta.file_type().is_symlink()
+        && cli_tools_common::paths_refer_to_same_file(source, destination)
+    {
+        return Err(MoveError::Failed(anyhow::anyhow!(
+            "Refusing to move symlink {} onto its own target {}",
+            source.display(),
+            destination.display()
+        )));
+    }
+    Ok(())
 }
 
 /// Move one indexed file using a caller-supplied transfer function, verifying against the live on-disk size.
@@ -683,31 +753,18 @@ fn move_indexed_file_with(
     }
     let source_size = source_meta.len();
     let dest_meta = fs::symlink_metadata(destination).ok();
-    let target = resolve_destination_target(destination, context)?;
+    let mut target = resolve_destination_target(destination, context)?;
 
     if let Some(ref existing_dest_meta) = dest_meta {
-        if existing_dest_meta.file_type().is_dir() {
-            return Err(MoveError::Failed(anyhow::anyhow!(
-                "Refusing to overwrite directory at destination: {}",
-                destination.display()
-            )));
-        }
-        if source_meta.file_type().is_symlink()
-            && !existing_dest_meta.file_type().is_symlink()
-            && cli_tools_common::paths_refer_to_same_file(source, destination)
-        {
-            return Err(MoveError::Failed(anyhow::anyhow!(
-                "Refusing to move symlink {} onto its own target {}",
-                source.display(),
-                destination.display()
-            )));
-        }
+        target.replaced = differently_spelled_entry(destination, &target.key, &file.full_path, context.database)
+            .map_err(MoveError::Failed)?;
+        reject_unsafe_replacement(source, &source_meta, destination, existing_dest_meta)?;
 
         // Only deduplicate two independent regular files so a symlink pointing to the source is never left dangling.
         if context.force_overwrite
             && source_meta.file_type().is_file()
             && existing_dest_meta.file_type().is_file()
-            && !cli_tools_common::paths_refer_to_same_entry(source, destination)
+            && !paths_refer_to_same_entry(source, destination)
         {
             match files_have_same_contents(source, destination) {
                 Ok(true) => {
@@ -2730,6 +2787,173 @@ mod test_mover_mutation_gaps {
         assert_eq!(
             resolve_stored_destination_key(Path::new(r"M:\clip.mp4"), Some(&mappings)),
             r"\\nas\media\clip.mp4"
+        );
+    }
+}
+
+#[cfg(test)]
+#[cfg(windows)]
+mod test_mapped_share_spelling {
+    use cli_tools_common::PathChange;
+    use cli_tools_common::test_support::TempTree;
+    use filefind_common::IndexUpdater;
+    use filefind_common::types::{IndexedVolume, VolumeType};
+
+    use super::*;
+
+    /// Share as the daemon stored it, which the configured mapping spells in lowercase.
+    const STORED_SHARE: &str = r"\\NAS\Share";
+
+    /// A temporary tree that stands for the mapped drive, with an index that stores it below the share.
+    struct MappedShare {
+        /// Files on the "mapped drive".
+        tree: TempTree,
+        /// Index database file.
+        database_path: PathBuf,
+        /// Index with the volume of the share.
+        database: Database,
+        /// Id of the volume.
+        volume_id: i64,
+        /// Mapping of the lowercase share to the drive that holds the tree.
+        mappings: HashMap<String, String>,
+    }
+
+    impl MappedShare {
+        fn new() -> Self {
+            let tree = TempTree::new();
+            let database_path = tree.path().join("filefind.redb");
+            let database = Database::open(&database_path).unwrap();
+            let volume_id = database
+                .upsert_volume(&IndexedVolume::new(
+                    "NAS".into(),
+                    STORED_SHARE.into(),
+                    VolumeType::Network,
+                ))
+                .unwrap();
+            let drive = tree.path().to_string_lossy().chars().take(1).collect();
+            Self {
+                mappings: HashMap::from([(STORED_SHARE.to_lowercase(), drive)]),
+                tree,
+                database_path,
+                database,
+                volume_id,
+            }
+        }
+
+        /// Path of `relative` as the index stores it below the share.
+        fn stored(&self, relative: &str) -> String {
+            let local = self.tree.path().join(relative);
+            let below_drive = local.to_string_lossy().chars().skip(2).collect::<String>();
+            format!("{STORED_SHARE}{below_drive}")
+        }
+
+        /// Write the file `relative` and index it below the share.
+        fn add_file(&self, relative: &str, contents: &str) -> FileEntry {
+            let path = self.tree.path().join(relative);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, contents).unwrap();
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            let entry = FileEntry::new(self.volume_id, name, self.stored(relative), false);
+            self.database.insert_file(&entry).unwrap();
+            entry
+        }
+
+        /// Move `entry` from `source` into `directory` and return whether that succeeded.
+        fn move_into(&self, entry: &FileEntry, source: &str, directory: &str, force: bool) -> bool {
+            let destination = self.tree.path().join(directory);
+            let candidate = MoveCandidate {
+                entry: entry.clone(),
+                source_path: self.tree.path().join(source),
+                display_path: source.to_string(),
+            };
+            let abort_flag = AtomicBool::new(false);
+            let context = MoveContext {
+                destination: &destination,
+                force_overwrite: force,
+                database: &self.database,
+                abort_flag: &abort_flag,
+                lock_store: None,
+                path_mappings: Some(&self.mappings),
+                index_scope: &IndexScope::default(),
+            };
+            execute_candidate_moves(&[&candidate], 0, 0, Vec::new(), &context).moved == 1
+        }
+
+        fn indexed_paths(&self) -> Vec<String> {
+            let mut paths: Vec<String> = self
+                .database
+                .get_all_files()
+                .unwrap()
+                .into_iter()
+                .map(|entry| entry.full_path)
+                .collect();
+            paths.sort();
+            paths
+        }
+    }
+
+    #[test]
+    fn moved_file_takes_the_spelling_of_the_rows_around_it() {
+        let share = MappedShare::new();
+        share.add_file(r"Dest\other.mkv", "other");
+        let entry = share.add_file(r"src\movie.mkv", "movie");
+
+        assert!(share.move_into(&entry, r"src\movie.mkv", "dest", false));
+
+        assert_eq!(
+            share.indexed_paths(),
+            [share.stored(r"Dest\movie.mkv"), share.stored(r"Dest\other.mkv")]
+        );
+    }
+
+    #[test]
+    fn share_without_rows_takes_the_spelling_of_its_volume() {
+        let share = MappedShare::new();
+        fs::create_dir(share.tree.path().join("dest")).unwrap();
+        let entry = share.add_file(r"src\movie.mkv", "movie");
+        share.database.delete_file_by_path(&entry.full_path).unwrap();
+        let local_volume = IndexedVolume::new("LOCAL".into(), r"Q:\src".into(), VolumeType::Local);
+        let volume_id = share.database.upsert_volume(&local_volume).unwrap();
+        let entry = FileEntry::new(volume_id, "movie.mkv".into(), r"Q:\src\movie.mkv".into(), false);
+        share.database.insert_file(&entry).unwrap();
+
+        assert!(share.move_into(&entry, r"src\movie.mkv", "dest", false));
+
+        assert_eq!(share.indexed_paths(), [share.stored(r"dest\movie.mkv")]);
+    }
+
+    #[test]
+    fn forced_move_leaves_one_row_for_a_differently_spelled_destination() {
+        for (contents, kept_name) in [("new", "movie.mkv"), ("old", "Movie.mkv")] {
+            let share = MappedShare::new();
+            share.add_file(r"dest\Movie.mkv", "old");
+            let entry = share.add_file(r"src\movie.mkv", contents);
+
+            assert!(share.move_into(&entry, r"src\movie.mkv", "dest", true));
+
+            // An identical file is not moved, so the destination keeps its file and its name.
+            assert_eq!(share.indexed_paths(), [share.stored(&format!(r"dest\{kept_name}"))]);
+            let moved = share.tree.path().join(r"dest\movie.mkv");
+            assert_eq!(fs::read_to_string(moved).unwrap(), contents);
+            assert!(!share.tree.path().join(r"src\movie.mkv").exists());
+        }
+    }
+
+    #[test]
+    fn later_rename_of_the_directory_takes_the_moved_row_along() {
+        let share = MappedShare::new();
+        share.add_file(r"dest\other.mkv", "other");
+        let entry = share.add_file(r"src\movie.mkv", "movie");
+        assert!(share.move_into(&entry, r"src\movie.mkv", "dest", false));
+
+        let updater = IndexUpdater::open_at(&share.database_path, IndexScope::default()).unwrap();
+        let change = PathChange::moved_directory(share.stored("dest"), share.stored("renamed"));
+        let report = updater.apply(&[change]);
+
+        assert_eq!(report.errors, Vec::<String>::new());
+        assert_eq!(
+            share.indexed_paths(),
+            [share.stored(r"renamed\movie.mkv"), share.stored(r"renamed\other.mkv")]
         );
     }
 }

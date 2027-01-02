@@ -1280,6 +1280,49 @@ impl Database {
         Ok(updated)
     }
 
+    /// Reconcile a file moved over the file that is indexed at `replaced_path`, a spelling other than `new_path`.
+    ///
+    /// Both names are the same file on disk, so the entry at `replaced_path` is removed in the same transaction.
+    /// Returns false and changes nothing when the source has no entry.
+    ///
+    /// # Errors
+    /// Returns an error if the destination volume is not indexed or the transaction fails.
+    pub fn reconcile_moved_file_over(
+        &self,
+        old_path: &str,
+        new_path: &str,
+        new_name: &str,
+        replaced_path: &str,
+        mft_reference: Option<u64>,
+    ) -> Result<bool> {
+        let session = self.begin_write_session()?;
+        let updated = session.reconcile_moved_file(old_path, new_path, new_name, true, mft_reference)?;
+        if updated {
+            session.delete_file_by_path(replaced_path)?;
+        }
+        session.commit()?;
+        Ok(updated)
+    }
+
+    /// Spell `destination` the way the index stores it, for an entry that is about to move there.
+    ///
+    /// Windows paths ignore letter case, and later updates of a directory compare the stored paths exactly.
+    /// The directories take the spelling of the nearest one the index knows, or of the mount point of their volume.
+    /// The final name is kept, and other platforms keep `destination` unchanged.
+    ///
+    /// # Errors
+    /// Returns an error if the index cannot be read.
+    pub fn stored_destination_spelling(&self, destination: &str) -> Result<String> {
+        if !cfg!(windows) {
+            return Ok(destination.to_string());
+        }
+        let session = self.begin_write_session()?;
+        Ok(session
+            .spell_stored_directories(destination)?
+            .or_else(|| session.spell_stored_mount_point(destination))
+            .unwrap_or_else(|| destination.to_string()))
+    }
+
     /// Reconcile a simultaneous batch of file moves in one transaction, snapshotting every indexed source row
     /// before removing or rewriting any destination row so cycles and chains never lose entries or swap metadata.
     ///
