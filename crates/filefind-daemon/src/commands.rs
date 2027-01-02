@@ -53,7 +53,7 @@ pub fn start_daemon(options: &DaemonOptions, config: &Config) -> Result<()> {
         })
     } else {
         // Spawn a detached background process
-        spawn_background_daemon(options.rescan, options.web)?;
+        spawn_background_daemon(options)?;
         Ok(())
     }
 }
@@ -425,12 +425,30 @@ fn mount_points_equal(left: &str, right: &str) -> bool {
     }
 }
 
+/// Arguments of the detached process, which runs in the foreground with the options given to this one.
+fn background_daemon_arguments(options: &DaemonOptions) -> Vec<&'static str> {
+    let mut arguments = vec!["start", "-f"];
+    if options.rescan {
+        arguments.push("--rescan");
+    }
+    if options.web {
+        arguments.push("--web");
+    }
+    if let Some(log_level) = options.log_level {
+        arguments.extend(["--log", log_level.as_filter_str()]);
+    }
+    if options.verbose {
+        arguments.push("--verbose");
+    }
+    arguments
+}
+
 /// Spawn the daemon as a detached background process.
 ///
 /// This function spawns a new instance of the daemon executable with the `-f` (foreground)
 /// flag, but detached from the current console. The spawned process runs independently
 /// and survives after this process exits.
-fn spawn_background_daemon(rescan: bool, web: bool) -> Result<()> {
+fn spawn_background_daemon(options: &DaemonOptions) -> Result<()> {
     let client = IpcClient::new();
     if client.is_daemon_running() {
         anyhow::bail!("Daemon is already running");
@@ -440,14 +458,7 @@ fn spawn_background_daemon(rescan: bool, web: bool) -> Result<()> {
 
     // Run in foreground mode in the detached process
     let mut command = Command::new(&exe_path);
-    command.arg("start").arg("-f");
-
-    if rescan {
-        command.arg("--rescan");
-    }
-    if web {
-        command.arg("--web");
-    }
+    command.args(background_daemon_arguments(options));
 
     let mut child = detach_process(&mut command)
         .spawn()
@@ -735,5 +746,29 @@ mod test_remove_volume {
 
         assert!(remove_volume_with_running_check(&db_path, "1", true, false).is_err());
         assert!(!db_path.exists());
+    }
+}
+
+#[cfg(test)]
+mod test_background_daemon_arguments {
+    use filefind_common::LogLevel;
+
+    use super::*;
+
+    #[test]
+    fn options_of_the_command_line_reach_the_background_daemon() {
+        assert_eq!(background_daemon_arguments(&DaemonOptions::default()), ["start", "-f"]);
+
+        let options = DaemonOptions {
+            rescan: true,
+            web: true,
+            log_level: Some(LogLevel::Trace),
+            verbose: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            background_daemon_arguments(&options),
+            ["start", "-f", "--rescan", "--web", "--log", "trace", "--verbose"]
+        );
     }
 }

@@ -960,7 +960,7 @@ Its `<img>` requests to `/api/search` are served too, each a scan of the index.
 
 ### 13. The daemon commands and tests
 
-- [ ] **13.1** `filefind-daemon: pass the log options to the background daemon` (P3, traced)
+- [x] **13.1** `filefind-daemon: pass the log options to the background daemon` (P3, traced)
 
   `spawn_background_daemon` (`commands.rs`, lines 409 to 426) passes only `--rescan` and `--web`,
   so `filefindd -l debug start` logs at the level of the config file.

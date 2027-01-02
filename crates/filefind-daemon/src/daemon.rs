@@ -15,7 +15,7 @@ use anyhow::{Context, Result};
 use cli_tools_common::{PathChange, file_reference, mount_root_is_available, print_cyan, print_green, print_yellow};
 use filefind_common::scope::find_most_specific_volume;
 use filefind_common::{
-    Config, DaemonStateInfo, Database, FileChangeEvent, FileEntry, IndexScope, IndexUpdater, IndexedVolume,
+    Config, DaemonStateInfo, Database, FileChangeEvent, FileEntry, IndexScope, IndexUpdater, IndexedVolume, LogLevel,
     VolumeMount, VolumeType, database_identity, extract_drive_letter_from_str, index_queue, normalize_drive_root,
 };
 use tokio::sync::mpsc;
@@ -130,6 +130,12 @@ pub struct DaemonOptions {
 
     /// Host the embedded local web dashboard in-process.
     pub web: bool,
+
+    /// Log level given on the command line, which a background daemon is started with.
+    pub log_level: Option<LogLevel>,
+
+    /// Whether verbose output was asked for on the command line, which a background daemon is started with.
+    pub verbose: bool,
 
     /// USN Journal poll interval in milliseconds.
     /// Controls how often the daemon checks for NTFS file system changes.
@@ -2154,6 +2160,8 @@ impl Default for DaemonOptions {
             foreground: false,
             rescan: false,
             web: false,
+            log_level: None,
+            verbose: false,
             usn_poll_interval_ms: DEFAULT_USN_POLL_INTERVAL_MS,
             watcher_debounce_ms: DEFAULT_WATCHER_DEBOUNCE_MS,
         }
@@ -2577,6 +2585,8 @@ mod tests {
             foreground: true,
             rescan: true,
             web: true,
+            log_level: None,
+            verbose: false,
             usn_poll_interval_ms: 500,
             watcher_debounce_ms: 200,
         };
@@ -4113,6 +4123,8 @@ mod tests {
             foreground: true,
             rescan: true,
             web: false,
+            log_level: Some(LogLevel::Debug),
+            verbose: true,
             usn_poll_interval_ms: 250,
             watcher_debounce_ms: 500,
         };

@@ -170,6 +170,8 @@ fn main() -> Result<()> {
                 foreground,
                 rescan,
                 web,
+                log_level: args.log_level,
+                verbose: args.verbose,
                 ..Default::default()
             };
             commands::start_daemon(&options, &config)
@@ -1008,5 +1010,27 @@ mod test_reset_database_safety {
             bytes_before,
             "database file must remain untouched"
         );
+    }
+}
+
+#[cfg(test)]
+mod test_background_daemon_log_options {
+    use super::*;
+
+    #[test]
+    fn every_log_level_is_read_back_from_the_arguments_of_a_background_daemon() {
+        for level in [
+            LogLevel::Error,
+            LogLevel::Warn,
+            LogLevel::Info,
+            LogLevel::Debug,
+            LogLevel::Trace,
+        ] {
+            let cli =
+                DaemonCli::try_parse_from(["filefindd", "start", "-f", "--log", level.as_filter_str(), "--verbose"])
+                    .unwrap();
+            assert_eq!(cli.log_level, Some(level));
+            assert!(cli.verbose);
+        }
     }
 }
