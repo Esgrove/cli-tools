@@ -15,7 +15,7 @@ use std::sync::{Arc, PoisonError};
 use std::thread;
 
 use super::job_files::JobFiles;
-use super::{JobRun, QueueState, Shared};
+use super::{JobMessage, JobRun, QueueState, Shared};
 use crate::job::{FileOutcome, FileResult, JobId, Operation};
 use crate::journal::{CrashCleanup, InterruptedFile, clean_up_after_crash};
 use crate::pipeline::FileRecorder;
@@ -111,7 +111,7 @@ impl Shared {
         if let Some(message) = describe_kept(&cleanup.kept) {
             // The job stays on the list then, since nothing else names the copies.
             if let Ok(job) = state.job(id) {
-                job.message = Some(message);
+                job.message = Some(JobMessage::error(message));
             }
         } else if is_removal {
             self.forget(&mut state, id);

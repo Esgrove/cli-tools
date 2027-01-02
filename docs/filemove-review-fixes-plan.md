@@ -314,7 +314,7 @@ One commit each, in any order.
   "Remove from the list" on a cancelled or failed job takes away the way to continue it.
   Ask first when the job has files left, with the alert dialog that quitting uses.
 
-- [ ] **4.13** `filemove: tell warnings of a job from its errors`
+- [x] **4.13** `filemove: tell warnings of a job from its errors`
 
   `JobStatus::message` holds low space and the dates of folders as well as failures,
   and the row draws all of them in the danger color.

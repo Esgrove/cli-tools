@@ -1,6 +1,6 @@
 //! Drawing the rows of the job list.
 
-use cli_tools_filemove::{JobState, Operation};
+use cli_tools_filemove::{JobMessageKind, JobState, Operation};
 use gpui_kit::component::menu::ContextMenuExt as _;
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -149,7 +149,12 @@ fn render_paths(row: &JobRow, cx: &App) -> Div {
                 }),
         )
         .when_some(row.status.message.clone(), |paths, message| {
-            paths.child(div().text_sm().text_color(color(palette(cx).danger)).child(message))
+            let palette = palette(cx);
+            let message_color = color(match message.kind {
+                JobMessageKind::Warning => palette.warning,
+                JobMessageKind::Error => palette.danger,
+            });
+            paths.child(div().text_sm().text_color(message_color).child(message.text))
         })
 }
 

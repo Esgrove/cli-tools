@@ -13,7 +13,7 @@ use crate::job::{JobId, TransferJob};
 use crate::queue::{JobCommand, JobStatus};
 
 /// Version of the messages. Every change of a type that they contain needs a new one.
-pub const PROTOCOL_VERSION: u8 = 1;
+pub const PROTOCOL_VERSION: u8 = 2;
 
 /// What another process asks of the queue.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -139,6 +139,7 @@ mod test_protocol {
     use crate::job::{JobState, Operation};
     use crate::observer::JobSnapshot;
     use crate::options::{ConflictPolicy, TransferOptions};
+    use crate::queue::JobMessage;
     use crate::scheduler::{QueueMove, WaitReason};
 
     fn job() -> TransferJob {
@@ -171,7 +172,7 @@ mod test_protocol {
                 source: file("a"),
                 target: file("b"),
             }),
-            message: Some("message".to_string()),
+            message: Some(JobMessage::warning("message")),
         }
     }
 

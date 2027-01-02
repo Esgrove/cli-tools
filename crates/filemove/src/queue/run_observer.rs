@@ -6,7 +6,7 @@ use std::time::Duration;
 use cli_tools_common::format_size;
 
 use super::job_files::{JobFile, JobFileState};
-use super::{JobRun, Shared};
+use super::{JobMessage, JobRun, Shared};
 use crate::conflict::{Conflict, ConflictAnswer, ConflictResolver};
 use crate::job::{FileOutcome, FileResult};
 use crate::observer::{TransferEvent, TransferObserver};
@@ -25,7 +25,7 @@ pub(super) struct RunObserver<'a> {
 
 impl RunObserver<'_> {
     /// Show a problem of the whole job.
-    pub(super) fn show(&self, message: String) {
+    pub(super) fn show(&self, message: JobMessage) {
         let mut state = self.shared.lock();
         if let Ok(job) = state.job(self.run.id) {
             job.message = Some(message);
@@ -71,15 +71,15 @@ impl TransferObserver for RunObserver<'_> {
                     index.push(change.clone());
                 }
             }
-            TransferEvent::LowSpace { needed, available } => self.show(format!(
+            TransferEvent::LowSpace { needed, available } => self.show(JobMessage::warning(format!(
                 "The target drive has {} free, but up to {} may be needed",
                 format_size(available),
                 format_size(needed)
-            )),
+            ))),
             TransferEvent::FileRetrying { file, error, .. } => {
                 files.set_state(file, JobFileState::Retrying(error.to_string()));
             }
-            TransferEvent::Warning(message) => self.show(message.to_string()),
+            TransferEvent::Warning(message) => self.show(JobMessage::warning(message)),
             TransferEvent::DirectoryMoved { source, target } => files.add_result(&FileResult {
                 source: source.to_path_buf(),
                 target: target.to_path_buf(),

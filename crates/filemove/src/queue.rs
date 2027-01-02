@@ -12,6 +12,7 @@
 
 mod cleanup;
 mod job_files;
+mod job_message;
 mod journal_writer;
 mod run_observer;
 
@@ -31,6 +32,7 @@ use serde::{Deserialize, Serialize};
 use cleanup::{PendingCleanup, describe_kept};
 pub use job_files::{JobFile, JobFileState};
 use job_files::{JobFiles, is_failure};
+pub use job_message::{JobMessage, JobMessageKind};
 use journal_writer::JournalWriter;
 use run_observer::RunObserver;
 
@@ -93,7 +95,7 @@ pub struct JobStatus {
     /// The question that it waits for.
     pub conflict: Option<Conflict>,
     /// The latest problem that concerns the whole job.
-    pub message: Option<String>,
+    pub message: Option<JobMessage>,
 }
 
 /// The files that are being transferred.
@@ -179,7 +181,7 @@ struct QueuedJob {
     /// The answer that its thread did not take yet.
     answer: Option<ConflictAnswer>,
     /// The latest problem that concerns the whole job.
-    message: Option<String>,
+    message: Option<JobMessage>,
 }
 
 /// What the thread of one run takes from its job.
@@ -659,7 +661,8 @@ impl Shared {
                 // A job that runs already has the drives that it needs.
                 (Ok(job), Err(error)) if !job.is_active && !job.state.is_final() => {
                     job.state = JobState::Failed;
-                    job.message = Some(format!("The drives of the transfer cannot be reached: {error}"));
+                    let text = format!("The drives of the transfer cannot be reached: {error}");
+                    job.message = Some(JobMessage::error(text));
                     state.scheduler.remove(id);
                     shared.write_journal(move |journal| journal.set_state(id, JobState::Failed));
                 }
@@ -814,7 +817,8 @@ impl Shared {
         });
         let message = describe_kept(&cleanup.kept)
             .or(summary.error)
-            .or_else(|| recorder.and_then(|recorder| recorder.take_error()));
+            .or_else(|| recorder.and_then(|recorder| recorder.take_error()))
+            .map(JobMessage::error);
 
         let mut state = this.lock();
         state.running -= 1;
@@ -851,7 +855,8 @@ impl Shared {
         };
         // The names have to be stored before the first file gets one. Without a journal there is no answer.
         if let Ok(Err(error)) = stored.recv() {
-            RunObserver { shared: this, run }.show(format!("The transfer could not be stored: {error:#}"));
+            let text = format!("The transfer could not be stored: {error:#}");
+            RunObserver { shared: this, run }.show(JobMessage::error(text));
         }
         job
     }
@@ -1036,7 +1041,7 @@ mod test_job_queue {
     use crate::job::JobSource;
     use crate::journal::CrashCleanup;
     use crate::options::ConflictPolicy;
-    use crate::test_support::{Gate, HookedBackend};
+    use crate::test_support::{Gate, HookedBackend, WakeLog};
 
     const WAIT: Duration = Duration::from_secs(20);
 
@@ -1186,6 +1191,33 @@ mod test_job_queue {
 
     fn ids(jobs: &[JobStatus]) -> Vec<u64> {
         jobs.iter().map(|job| job.id.0).collect()
+    }
+
+    #[test]
+    fn a_problem_that_stops_no_file_is_a_warning() {
+        let tree = TempTree::new();
+        let source = tree.file_with("from/one.txt", "one");
+        let backend = HookedBackend::new(|_| Ok(())).with_wake_log(WakeLog::refusing());
+        let queue = JobQueue::new(QueueSetup {
+            config: FilemoveConfig::default(),
+            backend: Arc::new(backend),
+            locks: JobLocks::new(None),
+            journal: None,
+            index: IndexSync::new(Duration::ZERO, |_| {}),
+        })
+        .unwrap();
+        let job = TransferJob::new(Operation::Copy, [source], &tree.join("to"), TransferOptions::default());
+        queue.submit(job.unwrap()).unwrap();
+        let start = Instant::now();
+        while !queue.jobs()[0].state.is_final() {
+            assert!(start.elapsed() < WAIT, "the job did not end");
+            thread::sleep(Duration::from_millis(1));
+        }
+        let job = queue.jobs().remove(0);
+        assert_eq!((job.state, job.progress.files_failed), (JobState::Finished, 0));
+        let message = job.message.unwrap();
+        assert_eq!(message.kind, JobMessageKind::Warning);
+        assert!(message.text.contains("go to sleep"), "{}", message.text);
     }
 
     #[test]
@@ -1579,10 +1611,9 @@ mod test_job_queue {
         setup.queue.command(id, JobCommand::Cancel).unwrap();
         wait_for_cleanup(&setup);
         setup.wait_for("naming the kept copy", |jobs| {
-            jobs[0]
-                .message
-                .as_ref()
-                .is_some_and(|message| message.contains("lost.txt.copy-tmp"))
+            jobs[0].message.as_ref().is_some_and(|message| {
+                message.kind == JobMessageKind::Error && message.text.contains("lost.txt.copy-tmp")
+            })
         });
         assert!(setup.tree.exists("to/a/lost.txt.copy-tmp"));
         assert_eq!(setup.status(id).state, JobState::Cancelled);
@@ -1847,7 +1878,7 @@ mod test_job_queue {
         setup.gate.open();
         setup.wait_for_state(id, JobState::Finished);
         assert!(setup.tree.exists("to/x.txt.copy-tmp"));
-        assert!(setup.status(id).message.unwrap().contains("x.txt.copy-tmp"));
+        assert!(setup.status(id).message.unwrap().text.contains("x.txt.copy-tmp"));
     }
 
     #[test]

@@ -5,10 +5,10 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use cli_tools_common::{detach_process, format_size, print_error};
+use cli_tools_common::{detach_process, format_size, print_error, print_warning};
 use colored::Colorize;
 
-use cli_tools_filemove::{JobCommand, JobId, JobState, JobStatus, QueueClient, TransferJob};
+use cli_tools_filemove::{JobCommand, JobId, JobMessageKind, JobState, JobStatus, QueueClient, TransferJob};
 
 /// Environment variable that names another window program. An empty value means that there is none.
 const GUI_PATH_ENV: &str = "FILEMOVE_GUI";
@@ -63,7 +63,10 @@ pub fn print_jobs() -> Result<()> {
             for job in &jobs {
                 println!("{}", describe_job(job));
                 if let Some(message) = &job.message {
-                    print_error!("{message}");
+                    match message.kind {
+                        JobMessageKind::Warning => print_warning!("{}", message.text),
+                        JobMessageKind::Error => print_error!("{}", message.text),
+                    }
                 }
             }
         }

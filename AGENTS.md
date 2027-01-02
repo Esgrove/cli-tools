@@ -437,6 +437,7 @@ A binary only crate keeps its binary in `src/main.rs`.
     - `queue.rs` - The `JobQueue` of one process, with its commands and the threads that run the jobs
     - `queue/cleanup.rs` - Cleaning up after a crash when the job is stopped or removed
     - `queue/job_files.rs` - The started files of a job and their states
+    - `queue/job_message.rs` - The latest problem of a whole job, a warning or an error
     - `queue/journal_writer.rs` - The thread that stores the changes of the queue
     - `queue/run_observer.rs` - What the queue does with the events and the questions of a running job
     - `host.rs` - The pipe server that takes requests of other processes for the queue
