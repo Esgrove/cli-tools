@@ -114,6 +114,7 @@ and the root `AGENTS.md` for the general workspace rules.
 - A watch that dies, after an error or when its root is gone, requests a scan
   and is registered again by the next periodic or requested scan, or as soon as an unavailable root is back.
   A dead watch does not turn on the short retry interval of roots that were never registered.
+  A watch that the operating system refuses at once counts as dead from the start.
   The state is in `watcher/dead_watches.rs`.
   The `notify` callback never takes a lock that is held during a call into `notify`, since that would deadlock.
 - An elevated daemon runs in its own logon session and may not reach a UNC path the user's session reaches,

@@ -166,7 +166,6 @@ impl FileWatcher {
             .collect();
         let scope = IndexScope::new(watched_roots, self.exclude_patterns.clone(), self.exclude_globs.clone());
         let debounce_ms = self.debounce_ms;
-        let recursive = self.recursive;
 
         // Create a channel for notify events
         let (notify_tx, mut notify_rx) = mpsc::channel(1000);
@@ -176,7 +175,7 @@ impl FileWatcher {
 
         // Add paths to watch and record which ones actually registered.
         let mut initial_registered = HashSet::new();
-        Self::watch_configured_paths(&mut watcher, &watched_paths, recursive, &mut initial_registered);
+        self.watch_configured_paths(&mut watcher, &mut initial_registered);
         if let Ok(mut paths) = self.registered_paths.lock() {
             *paths = initial_registered;
         }
@@ -242,7 +241,7 @@ impl FileWatcher {
         self.register_paths(|path, registered_paths| !registered_paths.contains(path))
     }
 
-    /// Register the paths whose watch died and that are accessible again.
+    /// Register the paths whose watch was refused or died and that are accessible again.
     ///
     /// This belongs to the periodic scan, and not to the scan that a dead watch asks for,
     /// since a share that ends every watch would then be scanned without a pause.
@@ -253,7 +252,7 @@ impl FileWatcher {
 
     /// Return whether any configured path has never been registered with the OS watcher.
     ///
-    /// A path whose watch died does not count, so it does not turn on the short scan interval.
+    /// A path whose watch was refused or died does not count, so it does not turn on the short scan interval.
     #[must_use]
     pub fn has_unregistered_paths(&self) -> bool {
         self.registered_path_count() < self.watched_paths.len()
@@ -332,32 +331,61 @@ impl FileWatcher {
         let Ok(mut registered_paths) = self.registered_paths.lock() else {
             return 0;
         };
-        let mode = if self.recursive {
-            RecursiveMode::Recursive
-        } else {
-            RecursiveMode::NonRecursive
-        };
+        let mode = self.recursive_mode();
 
         let mut added = 0usize;
         for path in &self.watched_paths {
             if !is_selected(path, &registered_paths) || !path.exists() {
                 continue;
             }
-            // The new watch can die before `watch` returns, so the old one is forgotten first.
-            self.dead_watches.revive(path);
-            match watcher.watch(path, mode) {
-                Ok(()) => {
-                    info!("Watching newly available path: {}", path.display());
-                    registered_paths.insert(path.clone());
-                    added += 1;
-                }
-                Err(error) if registered_paths.contains(path) => {
-                    self.dead_watches.bury([path], &error.to_string());
-                }
-                Err(error) => warn!("Failed to watch path {}: {}", path.display(), error),
+            if self.register_path(path, &mut registered_paths, || watcher.watch(path, mode)) {
+                info!("Watching newly available path: {}", path.display());
+                added += 1;
             }
         }
         added
+    }
+
+    /// Register one accessible path with `watch`, and return whether the watch was accepted.
+    ///
+    /// A refused watch is a dead one from the start, so the next periodic or requested scan tries it again.
+    fn register_path(
+        &self,
+        path: &PathBuf,
+        registered_paths: &mut HashSet<PathBuf>,
+        watch: impl FnOnce() -> notify::Result<()>,
+    ) -> bool {
+        // The new watch can die before `watch` returns, so the old one is forgotten first.
+        self.dead_watches.revive(path);
+        registered_paths.insert(path.clone());
+        match watch() {
+            Ok(()) => true,
+            Err(error) => {
+                self.dead_watches.bury([path], &error.to_string());
+                false
+            }
+        }
+    }
+
+    /// Register each configured path that is accessible with the underlying `notify` watcher.
+    fn watch_configured_paths(&self, watcher: &mut RecommendedWatcher, registered_paths: &mut HashSet<PathBuf>) {
+        let mode = self.recursive_mode();
+        for path in &self.watched_paths {
+            if !path.exists() {
+                Self::log_inaccessible_path(path);
+            } else if self.register_path(path, registered_paths, || watcher.watch(path, mode)) {
+                info!("Watching path: {}", path.display());
+            }
+        }
+    }
+
+    /// Whether `notify` watches the directories below each path too.
+    const fn recursive_mode(&self) -> RecursiveMode {
+        if self.recursive {
+            RecursiveMode::Recursive
+        } else {
+            RecursiveMode::NonRecursive
+        }
     }
 
     /// Check if a path should be excluded based on the exclusion patterns.
@@ -366,34 +394,6 @@ impl FileWatcher {
         let path_str = path.to_string_lossy();
         matches_exclude_rules(&path_str, &self.exclude_patterns)
             || filefind_common::scope::matches_exclude_globs(&path_str, &self.exclude_globs)
-    }
-
-    /// Register each configured path with the underlying `notify` watcher and record the ones that succeeded.
-    fn watch_configured_paths(
-        watcher: &mut RecommendedWatcher,
-        paths: &[PathBuf],
-        recursive: bool,
-        registered_paths: &mut HashSet<PathBuf>,
-    ) {
-        let mode = if recursive {
-            RecursiveMode::Recursive
-        } else {
-            RecursiveMode::NonRecursive
-        };
-
-        for path in paths {
-            if path.exists() {
-                match watcher.watch(path, mode) {
-                    Ok(()) => {
-                        info!("Watching path: {}", path.display());
-                        registered_paths.insert(path.clone());
-                    }
-                    Err(error) => warn!("Failed to watch path {}: {}", path.display(), error),
-                }
-            } else {
-                Self::log_inaccessible_path(path);
-            }
-        }
     }
 
     /// Log a descriptive warning for a path that could not be watched.
@@ -1098,6 +1098,65 @@ mod tests {
 
         assert!(!matches_exclude_patterns("any_file.txt", &patterns));
         assert!(!matches_exclude_patterns("", &patterns));
+    }
+}
+
+#[cfg(test)]
+mod test_refused_watch {
+    use super::*;
+
+    #[test]
+    fn refused_watch_waits_for_the_next_periodic_or_requested_scan() {
+        let temp = tempfile::tempdir().unwrap();
+        let refused = temp.path().join("refused");
+        let missing = temp.path().join("missing");
+        std::fs::create_dir(&refused).unwrap();
+        let watcher = FileWatcher::new(vec![refused.clone()], Vec::new(), 100, true);
+        let refuse = || Err(notify::Error::generic("not supported"));
+
+        let mut registered = watcher.registered_paths.lock().unwrap();
+        assert!(!watcher.register_path(&refused, &mut registered, refuse));
+        drop(registered);
+
+        assert!(!watcher.has_unregistered_paths());
+        assert_eq!(watcher.registered_watch_count(), 0);
+        assert!(watcher.dead_watches.contains(&refused));
+        assert!(!watcher.is_rescan_requested());
+
+        let mut registered = watcher.registered_paths.lock().unwrap();
+        assert!(watcher.register_path(&refused, &mut registered, || Ok(())));
+        drop(registered);
+        assert_eq!(watcher.registered_watch_count(), 1);
+        assert!(!watcher.dead_watches.contains(&refused));
+
+        let watcher = FileWatcher::new(vec![refused, missing], Vec::new(), 100, true);
+        let mut registered = watcher.registered_paths.lock().unwrap();
+        watcher.register_path(&watcher.watched_paths[0], &mut registered, refuse);
+        drop(registered);
+        assert!(
+            watcher.has_unregistered_paths(),
+            "a missing root keeps the short interval"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refused_watch_is_registered_by_a_revival() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(temp.path()).unwrap();
+        let missing = root.join("later");
+        let watcher = FileWatcher::new(vec![missing.clone()], Vec::new(), 100, true);
+        let (_receiver, _shutdown) = watcher.start().unwrap();
+        assert!(watcher.has_unregistered_paths());
+
+        std::fs::create_dir(&missing).unwrap();
+        let mut registered = watcher.registered_paths.lock().unwrap();
+        watcher.register_path(&missing, &mut registered, || Err(notify::Error::generic("refused")));
+        drop(registered);
+
+        assert_eq!(watcher.ensure_watches(), 0);
+        assert_eq!(watcher.revive_watches(), 1);
+        assert_eq!(watcher.registered_watch_count(), 1);
+        watcher.stop();
     }
 }
 

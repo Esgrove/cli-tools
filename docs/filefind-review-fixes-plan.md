@@ -192,7 +192,7 @@ so `needs_unavailable_retry` runs an incremental scan of every root at the short
 and the watch fails again each time.
 `dead_watches.rs` already guards the watch that is accepted and ends at once. This is the same case one step earlier.
 
-- [ ] **2.4** `filefind-daemon: retry a refused watch at the scan interval`
+- [x] **2.4** `filefind-daemon: retry a refused watch at the scan interval`
 
   Tests: a root that exists and whose watch is refused does not turn on the short retry interval.
   It is tried again by the next periodic or requested scan.

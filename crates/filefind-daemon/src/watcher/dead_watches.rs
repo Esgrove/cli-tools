@@ -1,4 +1,4 @@
-//! Watches that the operating system ended, such as those of a share that was disconnected.
+//! Watches that the operating system refused or ended, such as those of a share that was disconnected.
 //!
 //! The callback of `notify` records them here while the daemon registers paths,
 //! and the lock of [`DeadWatches`] is never held during a call into `notify`,
@@ -19,7 +19,7 @@ pub(super) struct DeadWatches {
 /// The paths that [`DeadWatches`] tracks.
 #[derive(Debug, Default)]
 struct State {
-    /// Paths whose watch ended and was not registered again.
+    /// Paths whose watch was refused or ended, and was not registered again.
     dead: HashSet<PathBuf>,
     /// Paths whose watch ended and has not delivered an event since then.
     ///
