@@ -44,7 +44,7 @@ impl RemovalProbe {
         match is_directory_on_disk() {
             Ok(found_directory) => found_directory == is_directory,
             Err(error) => {
-                if !is_missing_path(&error) {
+                if is_unreachable_volume(&error) {
                     self.unreachable_volumes.insert(volume_id);
                 }
                 false
@@ -53,16 +53,21 @@ impl RemovalProbe {
     }
 }
 
-/// Return whether `error` is the answer of a reachable volume that the path does not exist.
-fn is_missing_path(error: &io::Error) -> bool {
+/// Return whether `error` says that the volume does not answer, and not only that this path cannot be read.
+///
+/// A path below a file, or below a directory that may not be read, still got an answer of its volume.
+fn is_unreachable_volume(error: &io::Error) -> bool {
     #[cfg(windows)]
     if error
         .raw_os_error()
         .is_some_and(|code| UNREACHABLE_SHARE_ERRORS.contains(&code))
     {
-        return false;
+        return true;
     }
-    error.kind() == io::ErrorKind::NotFound
+    !matches!(
+        error.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory | io::ErrorKind::PermissionDenied
+    )
 }
 
 #[cfg(test)]
@@ -78,11 +83,28 @@ mod test_removal_probe {
     }
 
     #[test]
-    fn a_missing_path_does_not_stop_the_checks_of_its_volume() {
+    fn an_error_of_one_path_does_not_stop_the_checks_of_its_volume() {
+        for kind in [
+            io::ErrorKind::NotFound,
+            io::ErrorKind::NotADirectory,
+            io::ErrorKind::PermissionDenied,
+        ] {
+            let mut probe = RemovalProbe::default();
+            assert!(!probe.exists_again_with(1, false, || Err(kind.into())), "{kind}");
+            assert!(probe.exists_again_with(1, true, || Ok(true)), "{kind}");
+            assert!(!probe.exists_again_with(1, true, || Ok(false)), "{kind}");
+        }
+    }
+
+    #[test]
+    fn a_path_below_a_file_leaves_its_volume_reachable() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let file = temp.path().join("file.txt");
+        fs::write(&file, "text").unwrap();
         let mut probe = RemovalProbe::default();
-        assert!(!probe.exists_again_with(1, false, || Err(io::ErrorKind::NotFound.into())));
-        assert!(probe.exists_again_with(1, true, || Ok(true)));
-        assert!(!probe.exists_again_with(1, true, || Ok(false)));
+
+        assert!(!probe.exists_again(1, &file.join("gone.txt"), false));
+        assert!(probe.exists_again(1, &file, false));
     }
 
     #[test]
@@ -91,9 +113,9 @@ mod test_removal_probe {
         for code in UNREACHABLE_SHARE_ERRORS {
             let error = io::Error::from_raw_os_error(code);
             assert_eq!(error.kind(), io::ErrorKind::NotFound);
-            assert!(!is_missing_path(&error));
+            assert!(is_unreachable_volume(&error));
         }
-        assert!(is_missing_path(&io::Error::from_raw_os_error(2)));
-        assert!(is_missing_path(&io::Error::from_raw_os_error(3)));
+        assert!(!is_unreachable_volume(&io::Error::from_raw_os_error(2)));
+        assert!(!is_unreachable_volume(&io::Error::from_raw_os_error(3)));
     }
 }

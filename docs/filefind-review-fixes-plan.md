@@ -580,7 +580,7 @@ A removal of a path that exists again is already left out.
 
 #### 6.4 Smaller items
 
-- [ ] **6.4** `filefind-common: keep a volume reachable after an error on one path` (P3, hypothesis for the trigger)
+- [x] **6.4** `filefind-common: keep a volume reachable after an error on one path` (P3, hypothesis for the trigger)
 
   `RemovalProbe` (`index_updates/removal_probe.rs`, lines 44 to 66) marks a whole volume
   as unreachable for the rest of the drain on any error but `NotFound`.
