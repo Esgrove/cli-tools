@@ -589,7 +589,7 @@ A removal of a path that exists again is already left out.
   then a second removal on the same volume that exists again and keeps its entry.
   Fix: count `NotADirectory` as missing, and do not mark the volume on `PermissionDenied`.
 
-- [ ] **6.5** `filefind-common: set aside a queued batch that cannot be decoded` (P3, hypothesis)
+- [x] **6.5** `filefind-common: set aside a queued batch that cannot be decoded` (P3, hypothesis)
 
   A value of the pending table that does not decode panics in `crates/db/src/codec.rs` (line 49)
   for the daemon on every tick, for the CLI, and for `read_default_index_files`, and it blocks every batch behind it.

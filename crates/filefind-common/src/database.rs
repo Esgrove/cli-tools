@@ -33,9 +33,9 @@ pub(crate) use write_scope::DatabaseWriteSession;
 use schema::unix_to_system_time;
 use schema::{
     FILES_BY_FOLDED_PATH_TABLE, FILES_BY_MFT_TABLE, FILES_TABLE, META_NEXT_BATCH_ID, META_NEXT_FILE_ID,
-    META_NEXT_VOLUME_ID, META_SECONDARY_INDEXES_DROPPED, META_TABLE, PENDING_PATH_CHANGES_TABLE,
-    PENDING_PATH_CHANGES_V1_TABLE, StoredFile, StoredPendingBatch, StoredVolume, VOLUME_BY_SERIAL_TABLE, VOLUMES_TABLE,
-    bump_index_revision_in_write, fold_path_key, read_index_revision_in_read, remove_folded_paths,
+    META_NEXT_VOLUME_ID, META_SECONDARY_INDEXES_DROPPED, META_TABLE, PENDING_PATH_CHANGES_TABLE, RAW_PENDING_TABLES,
+    StoredFile, StoredPendingBatch, StoredVolume, VOLUME_BY_SERIAL_TABLE, VOLUMES_TABLE, bump_index_revision_in_write,
+    decode_pending_batch, fold_path_key, read_index_revision_in_read, remove_folded_paths,
     secondary_indexes_active_in_write, unique_stored_path_ignoring_case,
 };
 #[cfg(test)]
@@ -1356,7 +1356,7 @@ impl Database {
             .database
             .begin_read()
             .context("Failed to check the pending index changes")?;
-        for definition in [PENDING_PATH_CHANGES_V1_TABLE, PENDING_PATH_CHANGES_TABLE] {
+        for definition in RAW_PENDING_TABLES {
             let pending_table = read_transaction
                 .open_table(definition)
                 .context("Failed to check the pending index changes")?;
@@ -1369,6 +1369,8 @@ impl Database {
 
     /// Return the total number of individual changes across all queued batches.
     ///
+    /// A batch that cannot be decoded counts as one change.
+    ///
     /// # Errors
     /// Returns an error if the queue table cannot be read.
     pub(crate) fn pending_change_count(&self) -> Result<usize> {
@@ -1377,13 +1379,13 @@ impl Database {
             .begin_read()
             .context("Failed to count the pending index changes")?;
         let mut total = 0usize;
-        for definition in [PENDING_PATH_CHANGES_V1_TABLE, PENDING_PATH_CHANGES_TABLE] {
+        for definition in RAW_PENDING_TABLES {
             let pending_table = read_transaction
                 .open_table(definition)
                 .context("Failed to count the pending index changes")?;
             for row in pending_table.iter()? {
                 let (_, value_guard) = row?;
-                total += value_guard.value().changes.len();
+                total += decode_pending_batch(value_guard.value()).map_or(1, |batch| batch.changes.len());
             }
         }
         Ok(total)

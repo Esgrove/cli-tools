@@ -14,10 +14,9 @@ use cli_tools_common::system_time_to_unix_seconds;
 use redb::{Database as RedbDatabase, ReadableMultimapTable, ReadableTable, Table, WriteTransaction};
 
 use super::schema::{
-    FILES_BY_FOLDED_PATH_TABLE, FILES_BY_MFT_TABLE, FILES_TABLE, META_NEXT_FILE_ID, META_TABLE,
-    PENDING_PATH_CHANGES_TABLE, PENDING_PATH_CHANGES_V1_TABLE, StoredFile, StoredPendingBatch, VOLUMES_TABLE,
-    bump_index_revision_in_write, fold_path_key, remove_folded_paths, secondary_indexes_active_in_write,
-    unique_stored_path_ignoring_case,
+    FILES_BY_FOLDED_PATH_TABLE, FILES_BY_MFT_TABLE, FILES_TABLE, META_NEXT_FILE_ID, META_TABLE, RAW_PENDING_TABLES,
+    StoredFile, StoredPendingBatch, VOLUMES_TABLE, bump_index_revision_in_write, decode_pending_batch, fold_path_key,
+    remove_folded_paths, secondary_indexes_active_in_write, unique_stored_path_ignoring_case,
 };
 use super::{
     BatchInsertError, DirectoryMoveOutcome, SimultaneousFileMove, SimultaneousMoveCounts, allocate_entry_id,
@@ -909,18 +908,20 @@ impl DatabaseWriteSession {
 
     /// Read the oldest queued batch of pending path changes inside this write transaction.
     ///
+    /// The batch is an error when its stored bytes cannot be decoded.
+    ///
     /// # Errors
     /// Returns an error if the pending changes table cannot be read.
-    pub(crate) fn read_oldest_pending_batch(&self) -> Result<Option<(u64, StoredPendingBatch)>> {
-        let mut oldest: Option<(u64, StoredPendingBatch)> = None;
-        for definition in [PENDING_PATH_CHANGES_V1_TABLE, PENDING_PATH_CHANGES_TABLE] {
+    pub(crate) fn read_oldest_pending_batch(&self) -> Result<Option<(u64, Result<StoredPendingBatch>)>> {
+        let mut oldest: Option<(u64, Result<StoredPendingBatch>)> = None;
+        for definition in RAW_PENDING_TABLES {
             let pending_table = self.transaction.open_table(definition)?;
             if let Some((key_guard, value_guard)) = pending_table.first()?
                 && oldest
                     .as_ref()
                     .is_none_or(|(batch_id, _)| key_guard.value() < *batch_id)
             {
-                oldest = Some((key_guard.value(), value_guard.value()));
+                oldest = Some((key_guard.value(), decode_pending_batch(value_guard.value())));
             }
         }
         Ok(oldest)
@@ -931,7 +932,7 @@ impl DatabaseWriteSession {
     /// # Errors
     /// Returns an error if the pending changes table cannot be updated.
     pub(crate) fn delete_pending_batch(&self, batch_id: u64) -> Result<()> {
-        for definition in [PENDING_PATH_CHANGES_V1_TABLE, PENDING_PATH_CHANGES_TABLE] {
+        for definition in RAW_PENDING_TABLES {
             let mut pending_table = self.transaction.open_table(definition)?;
             let _ = pending_table.remove(batch_id)?;
         }

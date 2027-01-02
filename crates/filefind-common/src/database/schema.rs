@@ -12,7 +12,7 @@ use cli_tools_db::store;
 use cli_tools_db::{PostcardValue, StoredValue};
 use redb::{
     Database as RedbDatabase, MultimapTableDefinition, MultimapTableHandle, ReadableDatabase, ReadableMultimapTable,
-    ReadableTable, TableDefinition, WriteTransaction,
+    ReadableTable, TableDefinition, TypeName, Value, WriteTransaction,
 };
 use serde::{Deserialize, Serialize};
 
@@ -86,6 +86,15 @@ pub const PENDING_PATH_CHANGES_TABLE: TableDefinition<'_, u64, PostcardValue<Sto
 pub const PENDING_PATH_CHANGES_V1_TABLE: TableDefinition<'_, u64, PostcardValue<StoredPendingBatch>> =
     TableDefinition::new("filefind_pending_path_changes");
 
+/// The queue tables in the order of their versions, with the batches as stored bytes.
+///
+/// A newer tool can queue a batch that this version cannot decode, and a damaged file can hold one.
+/// Decoding through [`PostcardValue`] would panic, so readers go through [`decode_pending_batch`].
+pub const RAW_PENDING_TABLES: [TableDefinition<'_, u64, RawPendingBatch>; 2] = [
+    TableDefinition::new("filefind_pending_path_changes"),
+    TableDefinition::new("filefind_pending_path_changes_2"),
+];
+
 /// Persisted representation of an [`IndexedVolume`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct StoredVolume {
@@ -138,6 +147,10 @@ pub struct StoredPendingBatch {
     /// Ordered changes recorded in this batch.
     pub changes: Vec<StoredPendingChange>,
 }
+
+/// The stored bytes of a [`StoredPendingBatch`], for a table that is read without decoding its values.
+#[derive(Debug)]
+pub struct RawPendingBatch;
 
 /// One queued path change inside a [`StoredPendingBatch`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -243,6 +256,48 @@ impl StoredFile {
 
 impl StoredValue for StoredPendingBatch {
     const TYPE_NAME: &'static str = "filefind_common::StoredPendingBatch";
+}
+
+impl Value for RawPendingBatch {
+    type SelfType<'a>
+        = &'a [u8]
+    where
+        Self: 'a;
+
+    type AsBytes<'a>
+        = &'a [u8]
+    where
+        Self: 'a;
+
+    fn fixed_width() -> Option<usize> {
+        None
+    }
+
+    fn from_bytes<'a>(data: &'a [u8]) -> Self::SelfType<'a>
+    where
+        Self: 'a,
+    {
+        data
+    }
+
+    fn as_bytes<'a, 'b: 'a>(value: &'a Self::SelfType<'b>) -> Self::AsBytes<'a>
+    where
+        Self: 'b,
+    {
+        value
+    }
+
+    fn type_name() -> TypeName {
+        TypeName::new(StoredPendingBatch::TYPE_NAME)
+    }
+}
+
+/// Decode the stored bytes of a queued batch.
+///
+/// # Errors
+/// Returns an error when the bytes are not a batch that this version knows.
+pub(super) fn decode_pending_batch(bytes: &[u8]) -> Result<StoredPendingBatch> {
+    postcard::from_bytes(bytes).context("Failed to decode a batch of queued index changes")
 }
 
 /// Initialize the index schema and restore missing secondary indexes.

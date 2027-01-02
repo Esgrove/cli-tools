@@ -191,6 +191,7 @@ so a tool finishes without waiting on the index.
   A simultaneous batch, such as the file swaps of flipdate, is applied as one unit with `apply_simultaneous_file_moves`.
 - `drain_pending` applies and deletes each batch atomically in one `redb` write transaction,
   so a crash or a second drainer never applies a batch twice or loses one.
+  A batch that cannot be decoded is deleted with a warning, so it never blocks the ones behind it.
 - The daemon checks for queued changes on every loop tick and at startup,
   updating its directory path cache and in-memory index.
   The CLI drains the queue before direct fallback reads when the daemon is not running.

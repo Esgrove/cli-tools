@@ -222,6 +222,21 @@ fn drain_next_batch(updater: &IndexUpdater, removal_probe: &mut RemovalProbe, dr
     else {
         return Ok(false);
     };
+    let batch = match batch {
+        Ok(batch) => batch,
+        Err(error) => {
+            // The batch would fail the same way on every drain and block the ones behind it.
+            session.delete_pending_batch(batch_id)?;
+            session
+                .commit()
+                .context("Failed to commit the removal of an unreadable batch")?;
+            drain
+                .report
+                .errors
+                .push(format!("Dropped batch {batch_id} of the queue: {error:#}"));
+            return Ok(true);
+        }
+    };
 
     let changes: Vec<PathChange> = batch.changes.into_iter().map(path_change_from_stored).collect();
     let mut directory_changes = Vec::new();
@@ -258,7 +273,7 @@ mod test_index_queue {
     use tempfile::TempDir;
 
     use super::*;
-    use crate::database::schema::{PENDING_PATH_CHANGES_TABLE, PENDING_PATH_CHANGES_V1_TABLE};
+    use crate::database::schema::{PENDING_PATH_CHANGES_TABLE, PENDING_PATH_CHANGES_V1_TABLE, RAW_PENDING_TABLES};
     use crate::types::{FileEntry, IndexedVolume, VolumeType};
 
     /// A temporary index whose volume and configured root is the `indexed` directory of a temporary tree.
@@ -560,6 +575,32 @@ mod test_index_queue {
     }
 
     #[test]
+    fn a_batch_that_cannot_be_decoded_does_not_block_the_ones_behind_it() {
+        let index = QueueIndex::new();
+        index.index(&["old.txt"]);
+        let database = index.database();
+        let transaction = database.inner().begin_write().unwrap();
+        transaction
+            .open_table(RAW_PENDING_TABLES[1])
+            .unwrap()
+            .insert(0, [0xff_u8; 4].as_slice())
+            .unwrap();
+        transaction.commit().unwrap();
+        let change = PathChange::moved_file(index.path("old.txt"), index.path("new.txt"));
+        enqueue(&database, &[change], false).unwrap();
+        assert!(has_pending(&database).unwrap());
+        assert_eq!(pending_count(&database).unwrap(), 2);
+
+        let drain = drain_pending(&index.updater());
+
+        assert_eq!(drain.report.errors.len(), 1, "{:?}", drain.report.errors);
+        assert!(drain.report.errors[0].contains("batch 0"), "{:?}", drain.report.errors);
+        assert_eq!((drain.batches, drain.report.moved), (1, 1));
+        assert_eq!(index.indexed_names(), vec!["new.txt"]);
+        assert!(!has_pending(&database).unwrap());
+    }
+
+    #[test]
     fn a_queued_removal_of_a_path_that_exists_again_changes_nothing() {
         let index = QueueIndex::new();
         index.index(&["video.mp4", "show"]);
@@ -701,6 +742,7 @@ mod test_index_queue {
 
         let session = database.begin_write_session().unwrap();
         let (_, batch) = session.read_oldest_pending_batch().unwrap().unwrap();
+        let batch = batch.unwrap();
         let StoredPendingChange::Removed { from_path, .. } = &batch.changes[0] else {
             panic!("expected removed change");
         };
