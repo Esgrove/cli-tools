@@ -763,7 +763,7 @@ and the tools stop queuing their changes, both without a message.
   each compared with a fresh load of the database after the commit.
   Fix: share the prefix normalization between the two.
 
-- [ ] **9.7** `filefind-common: make the in-memory moves match the database` (P3, traced)
+- [x] **9.7** `filefind-common: make the in-memory moves match the database` (P3, traced)
 
   `update_file_path`, `rebase_files_under_path`, and `reconcile_simultaneous_file_moves` of `MemoryIndex`
   (`memory_index.rs`, lines 398 to 441 and 530 to 570) keep file references the database clears,

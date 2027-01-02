@@ -352,8 +352,8 @@ fn bench_memory_subtree(c: &mut Criterion) {
         });
         group.bench_function(BenchmarkId::new("rebase_folder_forward_and_back", count), |bench| {
             bench.iter(|| {
-                black_box(index.rebase_files_under_path(r"C:\folder_042", r"C:\moved_042", "moved_042"));
-                black_box(index.rebase_files_under_path(r"C:\moved_042", r"C:\folder_042", "folder_042"));
+                black_box(index.reconcile_moved_directory(r"C:\folder_042", r"C:\moved_042", "moved_042"));
+                black_box(index.reconcile_moved_directory(r"C:\moved_042", r"C:\folder_042", "folder_042"));
             });
         });
     }

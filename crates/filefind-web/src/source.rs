@@ -451,12 +451,9 @@ impl InProcessSource {
                         .file_name()
                         .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
                     if *is_directory {
-                        let _ = index.rebase_files_under_path(&old_path, &new_path, &new_name);
+                        let _ = index.reconcile_moved_directory(&old_path, &new_path, &new_name);
                     } else {
-                        if old_path != new_path {
-                            let _ = index.delete_file_by_path(&new_path);
-                        }
-                        let _ = index.update_file_path(&old_path, &new_path, &new_name);
+                        let _ = index.reconcile_moved_file(&old_path, &new_path, &new_name, true, None);
                     }
                 }
                 // The actions of the dashboard move and remove files, and never create one.

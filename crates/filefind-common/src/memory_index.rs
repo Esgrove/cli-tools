@@ -6,7 +6,7 @@
 //! queries in milliseconds across hundreds of thousands of files
 //! while persisting all mutations durably to `filefind.redb`.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::ops::Bound;
 use std::time::SystemTime;
 
@@ -16,10 +16,7 @@ use cli_tools_common::system_time_to_unix_seconds;
 use crate::database::schema::{StoredFile, unix_to_system_time};
 use crate::database::search::lowercase_for_search;
 use crate::database::write_scope::{subtree_roots, subtree_separators};
-use crate::database::{
-    Database, DatabaseStats, DirectoryMoveOutcome, SimultaneousFileMove, SimultaneousMoveCounts, SnapshotVisitor,
-    VolumeStats,
-};
+use crate::database::{Database, DatabaseStats, DirectoryMoveOutcome, SnapshotVisitor, VolumeStats};
 use crate::scope::{IndexScope, VolumeMount, find_most_specific_volume};
 use crate::types::{FileEntry, IndexedVolume};
 
@@ -407,52 +404,6 @@ impl MemoryIndex {
         removed
     }
 
-    /// Rename a single indexed entry from `old_path` to `new_path` with `new_name`.
-    pub fn update_file_path(&mut self, old_path: &str, new_path: &str, new_name: &str) -> bool {
-        let Some(mut entry) = self.get_file_by_path(old_path) else {
-            return false;
-        };
-        self.delete_file_by_path(old_path);
-        entry.full_path = new_path.to_string();
-        entry.name = new_name.to_string();
-        if let Some(volume_id) = self.volume_id_for_path(new_path) {
-            entry.volume_id = volume_id;
-        }
-        self.upsert_file(&entry);
-        true
-    }
-
-    /// Rebase `old_prefix` and all its descendants onto `new_prefix`, returning the moved count.
-    pub fn rebase_files_under_path(&mut self, old_prefix: &str, new_prefix: &str, new_name: &str) -> usize {
-        let subtree_paths = self.collect_subtree_paths(old_prefix, false);
-        if subtree_paths.is_empty() {
-            return 0;
-        }
-        let target_volume_id = self.volume_id_for_path(new_prefix);
-        let mut moved_entries = Vec::with_capacity(subtree_paths.len());
-
-        for path in &subtree_paths {
-            let Some(mut entry) = self.get_file_by_path(path) else {
-                continue;
-            };
-            let suffix = path.strip_prefix(old_prefix).unwrap_or("");
-            let new_path = format!("{new_prefix}{suffix}");
-            if suffix.is_empty() {
-                entry.name = new_name.to_string();
-            }
-            entry.full_path = new_path;
-            if let Some(volume_id) = target_volume_id {
-                entry.volume_id = volume_id;
-            }
-            moved_entries.push(entry);
-        }
-
-        self.delete_files_by_paths(&subtree_paths);
-        let moved = moved_entries.len();
-        self.upsert_files(&moved_entries);
-        moved
-    }
-
     /// Reconcile a moved file entry atomically in memory, optionally updating its MFT reference.
     pub fn reconcile_moved_file(
         &mut self,
@@ -479,6 +430,12 @@ impl MemoryIndex {
         true
     }
 
+    /// Replace the entries at `new_prefix` with the directory `old_prefix` and its descendants,
+    /// returning the number of moved entries.
+    pub fn reconcile_moved_directory(&mut self, old_prefix: &str, new_prefix: &str, new_name: &str) -> usize {
+        self.move_directory(old_prefix, new_prefix, new_name, None).moved
+    }
+
     /// Reconcile a moved directory subtree against `scope`, pruning entries that fall out of scope.
     pub fn reconcile_moved_directory_in_scope(
         &mut self,
@@ -487,99 +444,7 @@ impl MemoryIndex {
         new_name: &str,
         scope: &IndexScope,
     ) -> DirectoryMoveOutcome {
-        if old_prefix == new_prefix {
-            return DirectoryMoveOutcome::default();
-        }
-        let source_paths = self.collect_subtree_paths(old_prefix, false);
-        if source_paths.is_empty() {
-            return DirectoryMoveOutcome::default();
-        }
-        let target_mount = self.volume_for_path(new_prefix);
-        let destination_paths = self.collect_subtree_paths(new_prefix, true);
-
-        let mut rebased = Vec::with_capacity(source_paths.len());
-        let mut pruned = 0usize;
-        let mut pruned_directories = Vec::new();
-        for path in &source_paths {
-            let Some(mut entry) = self.get_file_by_path(path) else {
-                continue;
-            };
-            let suffix = path.strip_prefix(old_prefix).unwrap_or("");
-            let new_path = format!("{new_prefix}{suffix}");
-            let volume_root = target_mount.as_ref().map(|mount| mount.mount_point.as_str());
-            if !scope.is_subtree_entry_included(&new_path, new_prefix, volume_root) {
-                pruned += 1;
-                if entry.is_directory {
-                    pruned_directories.push(new_path);
-                }
-                continue;
-            }
-            if suffix.is_empty() {
-                entry.name = new_name.to_string();
-            }
-            entry.full_path = new_path;
-            if let Some(ref mount) = target_mount
-                && entry.volume_id != mount.volume_id
-            {
-                entry.volume_id = mount.volume_id;
-                entry.mft_reference = None;
-            }
-            rebased.push(entry);
-        }
-
-        self.delete_files_by_paths(&source_paths);
-        self.delete_files_by_paths(&destination_paths);
-        let moved = rebased.len();
-        self.upsert_files(&rebased);
-
-        DirectoryMoveOutcome {
-            moved,
-            pruned,
-            pruned_directories,
-        }
-    }
-
-    /// Apply a simultaneous batch of file moves in memory so swaps and chains never overwrite one another.
-    pub fn reconcile_simultaneous_file_moves(&mut self, moves: &[SimultaneousFileMove]) -> SimultaneousMoveCounts {
-        let mut counts = SimultaneousMoveCounts::default();
-        if moves.is_empty() {
-            return counts;
-        }
-
-        let mut snapshots = Vec::with_capacity(moves.len());
-        for item in moves {
-            snapshots.push(self.get_file_by_path(&item.old_path));
-        }
-
-        let mut paths_to_delete: HashSet<String> = HashSet::new();
-        let mut entries_to_insert: Vec<FileEntry> = Vec::new();
-
-        for (item, snapshot) in moves.iter().zip(snapshots) {
-            let Some(mut entry) = snapshot else {
-                counts.not_indexed += 1;
-                continue;
-            };
-            paths_to_delete.insert(item.old_path.clone());
-            let Some(ref new_path) = item.new_path else {
-                counts.removed += 1;
-                continue;
-            };
-            paths_to_delete.insert(new_path.clone());
-
-            entry.full_path.clone_from(new_path);
-            entry.name.clone_from(&item.new_name);
-            if let Some(volume_id) = self.volume_id_for_path(new_path) {
-                entry.volume_id = volume_id;
-            }
-            entry.mft_reference = item.mft_reference;
-            entries_to_insert.push(entry);
-            counts.moved += 1;
-        }
-
-        let delete_list: Vec<String> = paths_to_delete.into_iter().collect();
-        self.delete_files_by_paths(&delete_list);
-        self.upsert_files(&entries_to_insert);
-        counts
+        self.move_directory(old_prefix, new_prefix, new_name, Some(scope))
     }
 
     /// Reclaim space held by tombstoned entries and string arenas.
@@ -769,6 +634,66 @@ impl MemoryIndex {
             self.total_size = self.total_size.saturating_add(fields.size);
         }
         slot
+    }
+
+    /// Move a directory subtree over the entries at `new_prefix`, pruning what `scope` leaves out when it is given.
+    fn move_directory(
+        &mut self,
+        old_prefix: &str,
+        new_prefix: &str,
+        new_name: &str,
+        scope: Option<&IndexScope>,
+    ) -> DirectoryMoveOutcome {
+        if old_prefix == new_prefix {
+            return DirectoryMoveOutcome::default();
+        }
+        let source_paths = self.collect_subtree_paths(old_prefix, false);
+        if source_paths.is_empty() {
+            return DirectoryMoveOutcome::default();
+        }
+        let target_mount = self.volume_for_path(new_prefix);
+        let destination_paths = self.collect_subtree_paths(new_prefix, true);
+
+        let mut rebased = Vec::with_capacity(source_paths.len());
+        let mut pruned = 0usize;
+        let mut pruned_directories = Vec::new();
+        for path in &source_paths {
+            let Some(mut entry) = self.get_file_by_path(path) else {
+                continue;
+            };
+            let suffix = path.strip_prefix(old_prefix).unwrap_or("");
+            let new_path = format!("{new_prefix}{suffix}");
+            let volume_root = target_mount.as_ref().map(|mount| mount.mount_point.as_str());
+            if scope.is_some_and(|scope| !scope.is_subtree_entry_included(&new_path, new_prefix, volume_root)) {
+                pruned += 1;
+                if entry.is_directory {
+                    pruned_directories.push(new_path);
+                }
+                continue;
+            }
+            if suffix.is_empty() {
+                entry.name = new_name.to_string();
+            }
+            entry.full_path = new_path;
+            if let Some(ref mount) = target_mount
+                && entry.volume_id != mount.volume_id
+            {
+                entry.volume_id = mount.volume_id;
+                entry.mft_reference = None;
+            }
+            rebased.push(entry);
+        }
+
+        self.delete_files_by_paths(&source_paths);
+        self.delete_files_by_paths(&destination_paths);
+        let moved = rebased.len();
+        self.upsert_files(&rebased);
+
+        DirectoryMoveOutcome {
+            moved,
+            pruned,
+            pruned_directories,
+        }
     }
 
     /// Mark `slot` as dead and remove it from the MFT index and live counters.
@@ -1115,6 +1040,69 @@ mod test_memory_index_parity {
         assert_eq!(memory.find_duplicates(), database.find_duplicates().unwrap());
     }
 
+    /// Every entry of `index` in path order, without the identifiers that only the database assigns.
+    fn entries_in_path_order(files: Vec<FileEntry>) -> Vec<FileEntry> {
+        let mut files: Vec<FileEntry> = files
+            .into_iter()
+            .map(|mut file| {
+                file.id = None;
+                file
+            })
+            .collect();
+        files.sort_by(|left, right| left.full_path.cmp(&right.full_path));
+        files
+    }
+
+    #[test]
+    fn moves_leave_the_same_entries_as_in_the_database() {
+        // Each move as source, destination, and whether it is a directory.
+        for (old_path, new_path, is_directory) in [
+            (r"C:\Docs\notes.txt", r"C:\Docs\renamed.txt", false),
+            (r"C:\Docs\notes.txt", r"C:\Archive\report_2026.txt", false),
+            (r"C:\Docs\notes.txt", r"D:\notes.txt", false),
+            (r"C:\missing.txt", r"C:\Docs\notes.txt", false),
+            (r"C:\Docs", r"C:\Documents", true),
+            (r"C:\Docs", r"C:\Archive", true),
+            (r"C:\Docs", r"D:\Docs", true),
+            (r"C:\Docs\", r"C:\Documents", true),
+            (r"C:\App", r"C:\Application", true),
+            (r"C:\missing", r"C:\Docs", true),
+        ] {
+            let (database, _, _) = seeded_database_and_memory();
+            database
+                .upsert_volume(&IndexedVolume::new("OTHER".into(), "D:".into(), VolumeType::Ntfs))
+                .unwrap();
+            let mut memory = MemoryIndex::load_from_database(&database).unwrap();
+            let new_name = new_path.rsplit('\\').next().unwrap();
+
+            if is_directory {
+                let moved = database
+                    .reconcile_moved_directory(old_path, new_path, new_name)
+                    .unwrap();
+                assert_eq!(
+                    memory.reconcile_moved_directory(old_path, new_path, new_name),
+                    moved,
+                    "{old_path} {new_path}"
+                );
+            } else {
+                let moved = database
+                    .reconcile_moved_file(old_path, new_path, new_name, true, None)
+                    .unwrap();
+                assert_eq!(
+                    memory.reconcile_moved_file(old_path, new_path, new_name, true, None),
+                    moved,
+                    "{old_path} {new_path}"
+                );
+            }
+
+            assert_eq!(
+                entries_in_path_order(memory.search_by_path("", 100)),
+                entries_in_path_order(database.get_all_files().unwrap()),
+                "{old_path} {new_path}"
+            );
+        }
+    }
+
     #[test]
     fn mutations_and_compaction_preserve_consistency() {
         let (_, mut memory, volume_id) = seeded_database_and_memory();
@@ -1138,31 +1126,6 @@ mod test_memory_index_parity {
         let outcome = memory.reconcile_moved_directory_in_scope("C:\\Docs", "C:\\Documents", "Documents", &scope);
         assert_eq!(outcome.moved, 2);
         assert!(memory.get_file_by_path("C:\\Documents\\Report_2026.pdf").is_some());
-
-        let swaps = [
-            SimultaneousFileMove {
-                old_path: "C:\\Documents\\Report_2026.pdf".into(),
-                new_path: Some("C:\\Archive\\report_2026.txt".into()),
-                new_name: "report_2026.txt".into(),
-                mft_reference: None,
-            },
-            SimultaneousFileMove {
-                old_path: "C:\\Archive\\report_2026.txt".into(),
-                new_path: Some("C:\\Documents\\Report_2026.pdf".into()),
-                new_name: "Report_2026.pdf".into(),
-                mft_reference: None,
-            },
-        ];
-        let swap_counts = memory.reconcile_simultaneous_file_moves(&swaps);
-        assert_eq!(swap_counts.moved, 2);
-        assert_eq!(
-            memory.get_file_by_path("C:\\Archive\\report_2026.txt").unwrap().size,
-            1_500
-        );
-        assert_eq!(
-            memory.get_file_by_path("C:\\Documents\\Report_2026.pdf").unwrap().size,
-            2_500
-        );
 
         memory.compact();
         assert_eq!(memory.dead_entries, 0);
@@ -1416,6 +1379,7 @@ mod test_memory_index_parity {
 
 #[cfg(test)]
 mod test_memory_index_path_index {
+    use std::collections::HashSet;
     use std::time::{Duration, UNIX_EPOCH};
 
     use super::*;
