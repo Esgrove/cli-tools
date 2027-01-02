@@ -18,6 +18,7 @@ use std::path::{Path, PathBuf};
 use crate::config::{CONFIG_PATH_ENV, DATABASE_PATH_ENV, UserConfig};
 use crate::database::Database;
 use crate::index_updates::IndexUpdater;
+use crate::scope::IndexScope;
 use crate::types::{FileEntry, IndexedVolume, VolumeType};
 
 #[cfg(all(windows, feature = "ipc"))]
@@ -131,11 +132,9 @@ impl IndexFixture {
     /// # Panics
     /// Panics if the index cannot be opened or a queued change fails.
     pub fn apply_pending_changes(&self) {
-        let mut config = UserConfig::default();
-        config.daemon.database_path = Some(self.database_path.clone());
-        let updater = IndexUpdater::open_with_config(&config)
-            .expect("the fixture index should open")
-            .expect("the fixture index should exist");
+        // The config names no database, since FILEFIND_DB of the shell that runs the tests would win over it.
+        let scope = IndexScope::from_daemon_config(&UserConfig::default().daemon);
+        let updater = IndexUpdater::open_at(&self.database_path, scope).expect("the fixture index should open");
         let drain = crate::index_queue::drain_pending(&updater);
         assert_eq!(drain.report.errors, Vec::<String>::new(), "queued changes should apply");
     }
@@ -167,6 +166,24 @@ impl IndexFixture {
         paths.sort();
         paths
     }
+}
+
+/// Open the database that `config` names itself, whatever `FILEFIND_DB` says.
+#[cfg(test)]
+pub(crate) fn fixture_database(config: &UserConfig) -> Database {
+    let path = config.daemon.database_path.as_ref();
+    Database::open(path.expect("the fixture config should name a database")).expect("the fixture index should open")
+}
+
+/// Open an updater on the database that `config` names itself, whatever `FILEFIND_DB` says.
+#[cfg(test)]
+pub(crate) fn fixture_updater(config: &UserConfig) -> IndexUpdater {
+    let path = config.daemon.database_path.as_ref();
+    IndexUpdater::open_at(
+        path.expect("the fixture config should name a database"),
+        IndexScope::from_daemon_config(&config.daemon),
+    )
+    .expect("the fixture index should open")
 }
 
 #[cfg(test)]
@@ -216,6 +233,66 @@ mod test_index_fixture {
 
         assert_eq!(fixture.pending_change_count(), 1);
         assert_eq!(fixture.indexed_paths(), vec!["new.txt"]);
+        assert_eq!(fixture.pending_change_count(), 0);
+    }
+}
+
+#[cfg(test)]
+mod test_fixture_isolation {
+    use std::process::Command;
+
+    use cli_tools_common::PathChange;
+    use tempfile::TempDir;
+
+    use super::*;
+
+    /// Environment variable that tells the child test it runs inside a parent test.
+    const CHILD_MARKER_ENV: &str = "FILEFIND_FIXTURE_TEST_CHILD";
+
+    /// Full name of the child test, which drains the queue of a fixture of its own.
+    const CHILD_TEST_NAME: &str = "test_support::test_fixture_isolation::child_drains_its_own_fixture";
+
+    /// A fixture at `directory` with one indexed file whose move to "new.txt" is queued.
+    fn fixture_with_a_queued_move(directory: &Path) -> IndexFixture {
+        let old = directory.join("old.txt");
+        std::fs::write(&old, "content").unwrap();
+        let fixture = IndexFixture::create(&directory.join("filefind.redb"), directory, std::slice::from_ref(&old));
+        let database = Database::open(&fixture.database_path).unwrap();
+        let new = directory.join("new.txt");
+        std::fs::rename(&old, &new).unwrap();
+        let change = PathChange::moved_file(old, new);
+        crate::index_queue::enqueue(&database, &[change], false).unwrap();
+        fixture
+    }
+
+    #[test]
+    fn index_that_the_environment_names_stays_untouched() {
+        let temp = TempDir::new().unwrap();
+        let other = fixture_with_a_queued_move(temp.path());
+
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", CHILD_TEST_NAME, "--ignored", "--test-threads=1"])
+            .env(CHILD_MARKER_ENV, "1")
+            .env(DATABASE_PATH_ENV, &other.database_path)
+            .output()
+            .unwrap();
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{stdout}");
+        assert!(stdout.contains("1 passed"), "the child test did not run: {stdout}");
+        assert_eq!(other.pending_change_count(), 1);
+    }
+
+    #[test]
+    #[ignore = "runs only as the child process of the other test in this module"]
+    fn child_drains_its_own_fixture() {
+        if std::env::var_os(CHILD_MARKER_ENV).is_none() {
+            return;
+        }
+        let temp = TempDir::new().unwrap();
+        let fixture = fixture_with_a_queued_move(temp.path());
+
+        assert_eq!(fixture.indexed_paths(), ["new.txt"]);
         assert_eq!(fixture.pending_change_count(), 0);
     }
 }

@@ -1044,7 +1044,7 @@ mod test_index_updater {
         }
 
         fn open_database(&self) -> Database {
-            Database::open(&self.config.database_path()).unwrap()
+            crate::test_support::fixture_database(&self.config)
         }
 
         /// Join a relative path written with forward slashes using the platform separator.
@@ -1109,7 +1109,7 @@ mod test_index_updater {
         }
 
         fn updater(&self) -> IndexUpdater {
-            IndexUpdater::open_with_config(&self.config).unwrap().unwrap()
+            crate::test_support::fixture_updater(&self.config)
         }
     }
 
@@ -1705,7 +1705,7 @@ mod test_aliased_index_roots {
             config.daemon.database_path = Some(base.join("filefind.db"));
             config.daemon.paths = vec![stored_root.to_string_lossy().to_string()];
 
-            let database = Database::open(&config.database_path()).unwrap();
+            let database = crate::test_support::fixture_database(&config);
             database
                 .upsert_volume(&IndexedVolume {
                     id: None,
@@ -1734,7 +1734,7 @@ mod test_aliased_index_roots {
         }
 
         fn open_database(&self) -> Database {
-            Database::open(&self.config.database_path()).unwrap()
+            crate::test_support::fixture_database(&self.config)
         }
 
         fn index_under_stored_root(&self, entries: &[&str]) {
@@ -1787,7 +1787,7 @@ mod test_aliased_index_roots {
         }
 
         fn updater(&self) -> IndexUpdater {
-            IndexUpdater::open_with_config(&self.config).unwrap().unwrap()
+            crate::test_support::fixture_updater(&self.config)
         }
     }
 
@@ -1947,7 +1947,7 @@ mod test_windows_aliased_index_roots {
         }
 
         fn open_database(&self) -> Database {
-            Database::open(&self.config.database_path()).unwrap()
+            crate::test_support::fixture_database(&self.config)
         }
 
         /// Index the given paths relative to the stored root, marking those ending in a slash as directories.
@@ -2001,7 +2001,7 @@ mod test_windows_aliased_index_roots {
         }
 
         fn updater(&self) -> IndexUpdater {
-            IndexUpdater::open_with_config(&self.config).unwrap().unwrap()
+            crate::test_support::fixture_updater(&self.config)
         }
     }
 
@@ -2184,7 +2184,7 @@ mod test_created_entries {
         database
             .upsert_volume(&IndexedVolume::new("CREATED".into(), root, volume_type))
             .unwrap();
-        IndexUpdater::open_with_config(&config).unwrap().unwrap()
+        crate::test_support::fixture_updater(&config)
     }
 
     /// A creation at a fixed time.
@@ -2317,7 +2317,7 @@ mod test_shared_scope_and_volumes {
             root_b.to_string_lossy().into_owned(),
         ];
 
-        let database = Database::open(&config.database_path()).unwrap();
+        let database = crate::test_support::fixture_database(&config);
         let volume_a = database
             .upsert_volume(&IndexedVolume::new(
                 "VOL-A".into(),
@@ -2352,7 +2352,7 @@ mod test_shared_scope_and_volumes {
             })
             .unwrap();
 
-        let updater = IndexUpdater::open_with_config(&config).unwrap().unwrap();
+        let updater = crate::test_support::fixture_updater(&config);
         let changes = [PathChange::moved_directory(root_a.join("pack"), root_b.join("pack"))];
         let report = updater.apply(&changes);
         assert!(report.errors.is_empty(), "{:?}", report.errors);
@@ -2388,7 +2388,7 @@ mod test_shared_scope_and_volumes {
         config.daemon.exclude = vec!["ignored_dir".into()];
         config.daemon.exclude_patterns = vec!["*.tmp".into()];
 
-        let database = Database::open(&config.database_path()).unwrap();
+        let database = crate::test_support::fixture_database(&config);
         let volume_id = database
             .upsert_volume(&IndexedVolume::new(
                 "EXCL-VOL".into(),
@@ -2409,7 +2409,7 @@ mod test_shared_scope_and_volumes {
                 .unwrap();
         }
 
-        let updater = IndexUpdater::open_with_config(&config).unwrap().unwrap();
+        let updater = crate::test_support::fixture_updater(&config);
         let report = updater.apply(&[
             PathChange::moved_file(root.join("a.txt"), root.join("a.tmp")),
             PathChange::moved_file(root.join("b.txt"), root.join(".hidden.txt")),
@@ -2430,7 +2430,7 @@ mod test_shared_scope_and_volumes {
 
         let mut config = UserConfig::default();
         config.daemon.database_path = Some(temp.path().join("filefind.db"));
-        let database = Database::open(&config.database_path()).unwrap();
+        let database = crate::test_support::fixture_database(&config);
         database
             .upsert_volume(&IndexedVolume::new(
                 "UTF8-VOL".into(),
@@ -2440,7 +2440,7 @@ mod test_shared_scope_and_volumes {
             .unwrap();
 
         let bad_path = root.join(OsStr::from_bytes(b"bad-\xff.txt"));
-        let updater = IndexUpdater::open_with_config(&config).unwrap().unwrap();
+        let updater = crate::test_support::fixture_updater(&config);
         let report = updater.apply(&[PathChange::removed_file(bad_path)]);
 
         assert_eq!(report.errors.len(), 1);
@@ -2485,7 +2485,7 @@ mod test_moved_file_references {
             let mut config = UserConfig::default();
             config.daemon.database_path = Some(tree.join("filefind.db"));
             config.daemon.paths = vec![path_string(&first), path_string(&second)];
-            let database = Database::open(&config.database_path()).unwrap();
+            let database = crate::test_support::fixture_database(&config);
             let first_volume = database
                 .upsert_volume(&IndexedVolume::new(
                     "FIRST".into(),
@@ -2509,7 +2509,7 @@ mod test_moved_file_references {
         }
 
         fn database(&self) -> Database {
-            Database::open(&self.config.database_path()).unwrap()
+            crate::test_support::fixture_database(&self.config)
         }
 
         /// Index an existing path on `volume_id` with its real file reference.
@@ -2527,10 +2527,7 @@ mod test_moved_file_references {
 
         /// Apply one change with the index updater and assert that it moved an indexed entry.
         fn apply(&self, change: PathChange) {
-            let report = IndexUpdater::open_with_config(&self.config)
-                .unwrap()
-                .unwrap()
-                .apply(&[change]);
+            let report = crate::test_support::fixture_updater(&self.config).apply(&[change]);
             assert!(report.errors.is_empty(), "{:?}", report.errors);
             assert_eq!(report.moved, 1);
         }
@@ -2590,9 +2587,7 @@ mod test_moved_file_references {
         let (source, destination) = move_from_share_that_the_journal_followed(&drives);
         fs::write(&source, "another file").unwrap();
 
-        let report = IndexUpdater::open_with_config(&drives.config)
-            .unwrap()
-            .unwrap()
+        let report = crate::test_support::fixture_updater(&drives.config)
             .apply(&[PathChange::moved_file(source.clone(), destination.clone())]);
 
         assert_eq!((report.moved, report.not_indexed), (0, 1), "{:?}", report.errors);

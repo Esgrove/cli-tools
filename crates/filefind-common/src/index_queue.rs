@@ -302,7 +302,7 @@ mod test_index_queue {
         }
 
         fn database(&self) -> Database {
-            Database::open(&self.config.database_path()).unwrap()
+            crate::test_support::fixture_database(&self.config)
         }
 
         fn path(&self, name: &str) -> PathBuf {
@@ -336,7 +336,7 @@ mod test_index_queue {
         }
 
         fn updater(&self) -> IndexUpdater {
-            IndexUpdater::open_with_config(&self.config).unwrap().unwrap()
+            crate::test_support::fixture_updater(&self.config)
         }
     }
 
@@ -817,7 +817,7 @@ mod test_simultaneous_replay_preservation {
             let mut config = UserConfig::default();
             config.daemon.database_path = Some(temp.path().join("filefind.redb"));
             config.daemon.paths = vec![temp.path().join("indexed").to_string_lossy().to_string()];
-            let database = Database::open(&config.database_path()).unwrap();
+            let database = crate::test_support::fixture_database(&config);
             let volume_id = database
                 .upsert_volume(&IndexedVolume::new(
                     "REPLAY".into(),
@@ -834,7 +834,7 @@ mod test_simultaneous_replay_preservation {
         }
 
         fn database(&self) -> Database {
-            Database::open(&self.config.database_path()).unwrap()
+            crate::test_support::fixture_database(&self.config)
         }
 
         fn indexed_path(&self, name: &str) -> PathBuf {
@@ -855,7 +855,7 @@ mod test_simultaneous_replay_preservation {
         }
 
         fn updater(&self) -> IndexUpdater {
-            IndexUpdater::open_with_config(&self.config).unwrap().unwrap()
+            crate::test_support::fixture_updater(&self.config)
         }
     }
 

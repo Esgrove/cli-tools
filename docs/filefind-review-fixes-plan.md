@@ -609,7 +609,7 @@ A removal of a path that exists again is already left out.
   Fix: store the process id of the scan that dropped them, and rebuild only when that process is gone,
   with the liveness check of `cli_tools_db::locks`.
 
-- [ ] **6.7** `filefind-common: keep the fixture database whatever FILEFIND_DB says` (P3, traced)
+- [x] **6.7** `filefind-common: keep the fixture database whatever FILEFIND_DB says` (P3, traced)
 
   `IndexFixture::apply_pending_changes` (`test_support.rs`, lines 133 to 141)
   goes through `IndexUpdater::open_with_config`, and `resolve_database_path` prefers a non-empty `FILEFIND_DB`.
