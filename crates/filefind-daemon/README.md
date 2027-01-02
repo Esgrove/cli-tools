@@ -30,7 +30,7 @@ Commands:
   start       Start the daemon and begin indexing
   stop        Stop the running daemon
   status      Check daemon status
-  scan        Perform a one-time scan without starting the daemon
+  scan        Perform a one-time scan without starting the daemon, or have the running daemon scan
   stats       Show index statistics
   volumes     List indexed volumes
   detect      Detect available drives and their types
@@ -62,6 +62,7 @@ Options:
   -f, --foreground       Run in foreground instead of daemonizing
   -H, --hidden           Hide the console window (for use with Task Scheduler)
   -r, --rescan           Force a full rescan of all volumes
+  -w, --web              Host the embedded local web dashboard in-process
   -l, --log <LOG_LEVEL>  Set the log level [possible values: error, warn, info, debug, trace]
   -v, --verbose          Print verbose output
   -h, --help             Print help (see more with '--help')
@@ -69,10 +70,10 @@ Options:
 
 #### scan
 
-Perform a one-time scan without starting the daemon:
+Perform a one-time scan without starting the daemon, or have the running daemon scan:
 
 ```
-Perform a one-time scan without starting the daemon
+Perform a one-time scan without starting the daemon, or have the running daemon scan
 
 Usage: filefindd scan [OPTIONS] [PATH]
 

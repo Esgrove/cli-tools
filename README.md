@@ -337,7 +337,7 @@ Commands:
   start       Start the daemon and begin indexing
   stop        Stop the running daemon
   status      Check daemon status
-  scan        Perform a one-time scan without starting the daemon
+  scan        Perform a one-time scan without starting the daemon, or have the running daemon scan
   stats       Show index statistics
   volumes     List indexed volumes
   detect      Detect available drives and their types
