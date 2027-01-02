@@ -64,6 +64,8 @@ repos:
         entry: cargo run --quiet --bin rsorder -- --fix --quiet
         types: [file, rust]
         language: system
+        # One call handles every file, and concurrent cargo runs of the same binary fail at random.
+        require_serial: true
         priority: 0
 
       - id: rust-fmt
