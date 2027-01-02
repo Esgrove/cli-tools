@@ -39,7 +39,7 @@ impl AppView {
             .on_key_down(cx.listener(move |view, event, window, cx| {
                 // The keys of a focused button or table in the row bubble up to here.
                 if row_focus.is_focused(window) {
-                    view.on_focused_row_key(id, event, cx);
+                    view.on_focused_row_key(id, event, window, cx);
                 }
                 view.on_row_key(id, event, cx);
             }))

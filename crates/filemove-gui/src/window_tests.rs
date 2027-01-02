@@ -42,6 +42,15 @@ const TOOLTIP_DELAY: Duration = Duration::from_secs(1);
 /// The button of a question that says yes, whose id gpui-kit chooses.
 const CONFIRM: &str = "ok";
 
+/// Close the open question without saying yes.
+fn dismiss_question(fixture: &Fixture, cx: &mut TestAppContext) {
+    fixture.drive(cx, |window, cx| {
+        assert!(window.has_active_dialog(cx));
+        window.press("escape", cx);
+    });
+    fixture.drive(cx, |window, cx| assert!(!window.has_active_dialog(cx)));
+}
+
 #[gpui_kit::test]
 async fn a_submitted_job_shows_its_row_and_its_progress(cx: &mut TestAppContext) {
     let fixture = Fixture::new(cx);
@@ -84,7 +93,20 @@ async fn a_running_job_is_paused_continued_stopped_and_removed(cx: &mut TestAppC
     fixture.wait_for_state(cx, id, JobState::Cancelled).await;
     assert!(!fixture.tree.exists("to/one.txt"));
 
+    // The job can continue, so each way to remove it asks.
     fixture.drive(cx, |window, cx| window.click(of_job(REMOVE, id), cx));
+    dismiss_question(&fixture, cx);
+    fixture.choose(cx, of_job(MENU, id), "Remove from the list");
+    dismiss_question(&fixture, cx);
+    fixture.drive(cx, |window, cx| {
+        window.click(of_job(JOB_ROW, id), cx);
+        window.press("delete", cx);
+    });
+    dismiss_question(&fixture, cx);
+    assert_eq!(fixture.job(id).state, JobState::Cancelled);
+
+    fixture.drive(cx, |window, cx| window.click(of_job(REMOVE, id), cx));
+    fixture.drive(cx, |window, cx| window.click(CONFIRM, cx));
     assert_eq!(fixture.queue.jobs(), []);
     fixture.drive(cx, |window, _| assert!(window.try_find(of_job(JOB_ROW, id)).is_none()));
 }

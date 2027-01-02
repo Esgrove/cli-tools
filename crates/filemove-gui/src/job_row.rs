@@ -175,6 +175,14 @@ impl JobRow {
         )
     }
 
+    /// Whether the job ended before all of its files were handled, so removing it takes away the way to continue it.
+    #[must_use]
+    pub const fn can_continue_after_end(&self) -> bool {
+        let progress = &self.status.progress;
+        matches!(self.status.state, JobState::Cancelled | JobState::Failed)
+            && (!progress.is_planned || files_left(progress) > 0)
+    }
+
     /// Whether the job ended with files that can be tried again. A failed job is continued instead.
     #[must_use]
     pub const fn can_retry(&self) -> bool {
@@ -416,6 +424,29 @@ mod test_job_row {
         let mut waiting = job_status(5, JobState::Waiting);
         waiting.wait = Some(WaitReason::Job(JobId(4)));
         assert_eq!(JobRow::new(waiting).state_text(), "Awaiting job 4");
+    }
+
+    #[test]
+    fn only_a_job_with_files_left_can_continue_after_its_end() {
+        let can_continue = |state, mebibytes| {
+            let mut status = running(mebibytes);
+            status.state = state;
+            JobRow::new(status).can_continue_after_end()
+        };
+        for state in [JobState::Cancelled, JobState::Failed] {
+            assert!(can_continue(state, 99), "{state:?}");
+            assert!(!can_continue(state, 100), "{state:?}");
+            // Nobody knows what is left of a job that was not planned.
+            assert!(JobRow::new(job_status(1, state)).can_continue_after_end(), "{state:?}");
+        }
+        for state in [
+            JobState::Finished,
+            JobState::Running,
+            JobState::Paused,
+            JobState::Waiting,
+        ] {
+            assert!(!can_continue(state, 50), "{state:?}");
+        }
     }
 
     #[test]

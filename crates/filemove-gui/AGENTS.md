@@ -22,6 +22,7 @@ See the root `AGENTS.md` for the general workspace rules, and `/update-gpui-kit`
 - `file_manager.rs` - Opening the target of a job and showing its files in the file manager
 - `file_table.rs` - The files of one job as a table below its row
 - `conflict_panel.rs` - The question about a file whose target exists
+- `job_removal.rs` - Removing a job that ended, with a question when it could still continue
 - `job_order.rs` - Moving waiting jobs by dragging, and the menu and the keys of a row
 - `speed_graph.rs` - The speed history and the progress line that are painted behind a row
 - `closing.rs` - The close button, quitting with its question, and finishing the last files

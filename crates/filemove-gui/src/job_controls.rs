@@ -74,7 +74,8 @@ impl AppView {
                 buttons.child(command(RESUME, IconName::Play, "Continue", JobCommand::Resume))
             })
             .child(if row.status.state.is_final() {
-                command(REMOVE, IconName::Close, "Remove from the list", JobCommand::Remove)
+                icon_button(REMOVE, id, IconName::Close, "Remove from the list")
+                    .on_click(cx.listener(move |view, _, window, cx| view.request_removal(id, window, cx)))
             } else {
                 command(STOP, IconName::Square, "Stop", JobCommand::Cancel)
             })

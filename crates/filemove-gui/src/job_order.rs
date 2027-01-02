@@ -94,7 +94,13 @@ impl AppView {
     }
 
     /// Pause or continue the job of the focused row with Space, and remove one that ended with Delete.
-    pub(crate) fn on_focused_row_key(&mut self, id: JobId, event: &KeyDownEvent, cx: &mut Context<Self>) {
+    pub(crate) fn on_focused_row_key(
+        &mut self,
+        id: JobId,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(row) = self.rows.iter().find(|row| row.id() == id) else {
             return;
         };
@@ -104,7 +110,11 @@ impl AppView {
         let command = match event.keystroke.key.as_str() {
             "space" if row.can_pause() => JobCommand::Pause,
             "space" if row.can_resume() => JobCommand::Resume,
-            key if REMOVE_KEYS.contains(&key) && row.status.state.is_final() => JobCommand::Remove,
+            key if REMOVE_KEYS.contains(&key) && row.status.state.is_final() => {
+                cx.stop_propagation();
+                self.request_removal(id, window, cx);
+                return;
+            }
             _ => return,
         };
         cx.stop_propagation();
@@ -168,7 +178,10 @@ pub fn fill_row_menu(menu: PopupMenu, row: RowMenu, view: &WeakEntity<AppView>) 
         }))
         .separator();
     menu.item(if is_final {
-        entry("Remove from the list", JobCommand::Remove)
+        let view = view.clone();
+        PopupMenuItem::new("Remove from the list").on_click(move |_, window, cx| {
+            let _ = view.update(cx, |view, cx| view.request_removal(id, window, cx));
+        })
     } else {
         entry("Stop", JobCommand::Cancel)
     })

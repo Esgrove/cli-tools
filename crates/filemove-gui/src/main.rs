@@ -23,6 +23,7 @@ mod job_controls;
 mod job_list;
 mod job_order;
 mod job_paths;
+mod job_removal;
 mod job_row;
 mod launch;
 mod overall;

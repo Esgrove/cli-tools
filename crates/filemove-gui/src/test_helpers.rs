@@ -186,7 +186,11 @@ impl Fixture {
     pub fn choose_entry(&self, cx: &mut TestAppContext, label: &str) {
         self.drive(cx, |window, cx| {
             window.render_frame(cx);
-            let position = window.find_by_label(label).bounds().center();
+            // A button of the row can have the same label.
+            let menu = ElementId::from("popup-menu");
+            let entries = window.find_all_by_label(label);
+            let entry = entries.iter().find(|entry| entry.path().contains(&menu)).unwrap();
+            let position = entry.bounds().center();
             window.pointer_move(position, None, cx);
             window.pointer_down(position, MouseButton::Left, cx);
             window.pointer_up(position, MouseButton::Left, cx);

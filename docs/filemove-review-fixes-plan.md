@@ -309,7 +309,7 @@ One commit each, in any order.
   Truncate it with a tooltip, add a button that dismisses it,
   and let a command that succeeds keep the error of an earlier one.
 
-- [ ] **4.12** `filemove-gui: ask before removing a job that can continue`
+- [x] **4.12** `filemove-gui: ask before removing a job that can continue`
 
   "Remove from the list" on a cancelled or failed job takes away the way to continue it.
   Ask first when the job has files left, with the alert dialog that quitting uses.
