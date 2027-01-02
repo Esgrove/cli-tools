@@ -328,7 +328,7 @@ Two reviewers reported this independently, and no test has two volumes at one mo
   No stored type changes, so the schema version stays.
   A database that already holds such rows is repaired by the next scan of the drive. Test that as a case of its own.
 
-- [ ] **3.3** `filefind-daemon: follow the journal of the mounted volume`
+- [x] **3.3** `filefind-daemon: follow the journal of the mounted volume`
 
   Tests in `daemon.rs`, with records replayed as the existing journal tests do:
 

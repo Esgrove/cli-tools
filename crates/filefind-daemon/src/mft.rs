@@ -264,57 +264,9 @@ impl MftScanner {
     /// Get volume information for the scanned drive.
     ///
     /// # Errors
-    /// Returns an error if the Windows volume information API call fails.
-    #[cfg(windows)]
+    /// Returns an error if the volume information cannot be read, as on every platform but Windows.
     pub fn get_volume_info(&self) -> Result<IndexedVolume> {
-        let root_path: Vec<u16> = format!("{}:\\", self.drive_letter)
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
-
-        let mut volume_name_buffer = [0u16; 256];
-        let mut serial_number: u32 = 0;
-
-        let success = unsafe {
-            GetVolumeInformationW(
-                PCWSTR(root_path.as_ptr()),
-                Some(&mut volume_name_buffer),
-                Some(&raw mut serial_number),
-                None,
-                None,
-                None,
-            )
-            .is_ok()
-        };
-
-        if !success {
-            bail!("Failed to get volume information for {}:\\", self.drive_letter);
-        }
-
-        let label = String::from_utf16_lossy(&volume_name_buffer)
-            .trim_end_matches('\0')
-            .to_string();
-
-        Ok(IndexedVolume {
-            id: None,
-            serial_number: format!("{serial_number:08X}"),
-            label: if label.is_empty() { None } else { Some(label) },
-            mount_point: format!("{}:", self.drive_letter),
-            volume_type: VolumeType::Ntfs,
-            is_online: true,
-            last_scan_time: Some(SystemTime::now()),
-            last_usn: None,
-        })
-    }
-
-    /// Get volume information (non-Windows stub).
-    ///
-    /// # Errors
-    /// Always returns an error on non-Windows platforms.
-    #[expect(clippy::unused_self, reason = "signature mirrors the Windows implementation")]
-    #[cfg(not(windows))]
-    pub fn get_volume_info(&self) -> Result<IndexedVolume> {
-        bail!("MFT scanning is only supported on Windows");
+        read_volume_info(self.drive_letter)
     }
 
     /// Get NTFS volume data structure.
@@ -785,6 +737,61 @@ pub fn detect_ntfs_volumes() -> Vec<char> {
 #[cfg(not(windows))]
 pub const fn detect_ntfs_volumes() -> Vec<char> {
     Vec::new()
+}
+
+/// Read the serial number and the label of the NTFS volume mounted at `drive_letter`.
+///
+/// # Errors
+/// Returns an error if the Windows volume information API call fails.
+#[cfg(windows)]
+pub fn read_volume_info(drive_letter: char) -> Result<IndexedVolume> {
+    let root_path: Vec<u16> = format!("{drive_letter}:\\")
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+
+    let mut volume_name_buffer = [0u16; 256];
+    let mut serial_number: u32 = 0;
+
+    let success = unsafe {
+        GetVolumeInformationW(
+            PCWSTR(root_path.as_ptr()),
+            Some(&mut volume_name_buffer),
+            Some(&raw mut serial_number),
+            None,
+            None,
+            None,
+        )
+        .is_ok()
+    };
+
+    if !success {
+        bail!("Failed to get volume information for {drive_letter}:\\");
+    }
+
+    let label = String::from_utf16_lossy(&volume_name_buffer)
+        .trim_end_matches('\0')
+        .to_string();
+
+    Ok(IndexedVolume {
+        id: None,
+        serial_number: format!("{serial_number:08X}"),
+        label: if label.is_empty() { None } else { Some(label) },
+        mount_point: format!("{drive_letter}:"),
+        volume_type: VolumeType::Ntfs,
+        is_online: true,
+        last_scan_time: Some(SystemTime::now()),
+        last_usn: None,
+    })
+}
+
+/// Read the volume mounted at `drive_letter` (non-Windows stub).
+///
+/// # Errors
+/// Always returns an error on non-Windows platforms.
+#[cfg(not(windows))]
+pub fn read_volume_info(_drive_letter: char) -> Result<IndexedVolume> {
+    bail!("MFT scanning is only supported on Windows");
 }
 
 /// Return whether a volume whose file system reports `file_system_name` is a local NTFS volume,

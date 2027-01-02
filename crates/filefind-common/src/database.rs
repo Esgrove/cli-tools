@@ -392,19 +392,26 @@ impl Database {
         Ok(crate::scope::find_volume_id_for_path(path, &volumes))
     }
 
+    /// Return whether `volume_id` is an NTFS volume, whose entries store their MFT references.
+    ///
+    /// # Errors
+    /// Returns an error if the volume query fails.
+    pub fn is_ntfs_volume(&self, volume_id: i64) -> Result<bool> {
+        let read_transaction = self.database.begin_read().context("Failed to begin volume query")?;
+        let volumes_table = read_transaction.open_table(VOLUMES_TABLE)?;
+        Ok(volumes_table
+            .get(volume_id)?
+            .is_some_and(|guard| guard.value().volume_type == VolumeType::Ntfs))
+    }
+
     /// Return whether the most specific indexed volume containing `path` is an NTFS volume,
     /// whose entries store their MFT references.
     ///
     /// # Errors
     /// Returns an error if the volume query fails.
     pub fn is_on_ntfs_volume(&self, path: &str) -> Result<bool> {
-        let volumes = self.get_all_volumes()?;
-        let Some(volume_id) = crate::scope::find_volume_id_for_path(path, &volumes) else {
-            return Ok(false);
-        };
-        Ok(volumes
-            .iter()
-            .any(|volume| volume.id == Some(volume_id) && volume.volume_type == VolumeType::Ntfs))
+        self.get_volume_id_for_path(path)?
+            .map_or(Ok(false), |volume_id| self.is_ntfs_volume(volume_id))
     }
 
     /// Find the most specific indexed volume mount containing a path.
@@ -608,7 +615,9 @@ impl Database {
         Ok(entries)
     }
 
-    /// Return all indexed directories that have an MFT reference, paired with their volume mount point.
+    /// Return all directories of online volumes that have an MFT reference, paired with their volume mount point.
+    ///
+    /// The references of an offline volume belong to a disk that another one may have replaced at its mount point.
     ///
     /// # Errors
     /// Returns an error if the database read fails.
@@ -621,7 +630,10 @@ impl Database {
         let mut mount_points: HashMap<i64, String> = HashMap::new();
         for row in volumes_table.iter()? {
             let (id_guard, vol_guard) = row?;
-            mount_points.insert(id_guard.value(), vol_guard.value().mount_point);
+            let volume = vol_guard.value();
+            if volume.is_online {
+                mount_points.insert(id_guard.value(), volume.mount_point);
+            }
         }
 
         let files_table = read_transaction.open_table(FILES_TABLE)?;
@@ -6068,5 +6080,27 @@ mod test_retired_volumes {
             [state("REAL", true), state("path:E:\\", false)]
         );
         assert_eq!(paths(&database), ["E:\\a.txt"]);
+    }
+
+    #[test]
+    fn directories_of_a_retired_volume_are_not_listed_by_reference() {
+        let database = Database::open_in_memory().unwrap();
+        for (serial, name, reference) in [("OLD", "Old", 40), ("NEW", "New", 41)] {
+            let volume_id = add_volume(&database, serial, DRIVE, VolumeType::Ntfs);
+            let mut entry = FileEntry::new(volume_id, name.into(), format!("E:\\{name}"), true);
+            entry.mft_reference = Some(reference);
+            database.insert_file(&entry).unwrap();
+        }
+
+        let directories = database.get_directory_mft_paths().unwrap();
+
+        assert_eq!(
+            directories,
+            [DirectoryMftEntry {
+                mount_point: DRIVE.to_string(),
+                mft_reference: 41,
+                full_path: "E:\\New".to_string(),
+            }]
+        );
     }
 }

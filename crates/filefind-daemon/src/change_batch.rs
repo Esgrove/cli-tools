@@ -196,13 +196,13 @@ impl ChangeBatch {
             .reconcile_moved_directory_in_scope(old_path, new_path, new_name, scope)
     }
 
-    /// Update the last USN value of the volumes mounted at `drive_letter`.
+    /// Update the last USN value of one volume, returning whether the volume exists.
     ///
     /// # Errors
     /// Returns an error if the daemon has no database open or the write transaction cannot be opened,
     /// or if the update fails.
-    pub fn update_volume_usn_by_drive(&mut self, drive_letter: char, usn: i64) -> Result<bool> {
-        self.writer()?.update_volume_usn_by_drive(drive_letter, usn)
+    pub fn update_volume_usn(&mut self, volume_id: i64, usn: i64) -> Result<bool> {
+        self.writer()?.update_volume_usn(volume_id, usn)
     }
 
     /// Mark one change as finished, and commit the open transaction when it has reached a limit.

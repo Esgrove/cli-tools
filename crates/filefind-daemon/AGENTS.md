@@ -46,6 +46,11 @@ and the root `AGENTS.md` for the general workspace rules.
   A create there is ignored, and a rename there removes what was indexed under that reference,
   which also covers POSIX deletes that first move an entry into `$Extend\$Deleted`.
 - Walked folders store the MFT references of their entries on NTFS, so later records inside them resolve.
+- A monitor belongs to the volume row with the serial number of the mounted disk.
+  Its bookmark and the entries of its records are read and written by that volume id, never by drive letter,
+  since two disks can take turns on one letter.
+  A drive that gets a monitor while walk volumes are still stored for it is scanned at startup,
+  which replaces them with the volume of the drive.
 
 ## Batched index writes
 

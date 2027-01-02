@@ -15,15 +15,15 @@ use anyhow::{Context, Result};
 use cli_tools_common::{PathChange, file_reference, print_cyan, print_green, print_yellow};
 use filefind_common::scope::find_most_specific_volume;
 use filefind_common::{
-    Config, DaemonStateInfo, Database, FileChangeEvent, FileEntry, IndexScope, IndexUpdater, VolumeMount,
-    database_identity, extract_drive_letter_from_str, index_queue,
+    Config, DaemonStateInfo, Database, FileChangeEvent, FileEntry, IndexScope, IndexUpdater, IndexedVolume,
+    VolumeMount, VolumeType, database_identity, extract_drive_letter_from_str, index_queue,
 };
 use tokio::sync::mpsc;
 use tracing::{debug, error, info, trace, warn};
 
 use crate::change_batch::{ChangeBatch, ChangeBatchLimits};
 use crate::ipc_server::{EmbeddedDaemonControl, IpcServerState, IpcToDaemon, spawn_ipc_server_with_control};
-use crate::mft::detect_ntfs_volumes;
+use crate::mft::{detect_ntfs_volumes, read_volume_info};
 use crate::path_cache::{DirectoryCacheKey, DirectoryPathCache};
 use crate::pruner::prune_missing_entries;
 use crate::scanner::run_configured_scan;
@@ -144,8 +144,23 @@ struct VolumeMonitor {
     /// USN monitor for NTFS volumes (None for non-NTFS).
     usn_monitor: Option<UsnMonitor>,
 
+    /// Index volume of the disk that is mounted, or `None` when the disk is not indexed.
+    ///
+    /// Another disk can have been indexed at the same drive letter,
+    /// so the bookmark and the entries of the journal records are read and written through this volume.
+    volume_id: Option<i64>,
+
     /// Last processed USN for this volume.
     last_usn: i64,
+}
+
+/// The file that a journal record is about.
+#[derive(Debug, Clone, Copy)]
+struct JournalFile {
+    /// MFT file reference of the file.
+    file_reference: u64,
+    /// Index volume of the drive whose journal holds the record, or `None` to find the volume by path.
+    volume_id: Option<i64>,
 }
 
 /// Represents the running state of the daemon.
@@ -303,14 +318,20 @@ impl Daemon {
 
         // Arm the file watcher before walking so changes during startup scans are buffered and replayed.
         // Drives that get a USN monitor after the scan are left to their journal.
-        let watched_paths = self.startup_watched_paths(&detect_ntfs_volumes());
+        let detected_ntfs = detect_ntfs_volumes();
+        let watched_paths = self.startup_watched_paths(&detected_ntfs);
         let has_walked_roots = !watched_paths.is_empty();
         if has_walked_roots && let Err(error) = self.start_file_watcher(watched_paths) {
             warn!("Failed to start file watcher before initial scan: {error:#}");
         }
 
         // Perform initial scan if requested, if the database is empty, or to reconcile walked roots on restart.
-        let scans_at_startup = self.options.rescan || self.should_perform_initial_scan()? || has_walked_roots;
+        // Entries that were walked on a drive that has a journal belong to another volume than its records,
+        // so they are scanned into the volume of the drive first.
+        let scans_at_startup = self.options.rescan
+            || self.should_perform_initial_scan()?
+            || has_walked_roots
+            || self.has_walk_volume_on_journal_drive(&detected_ntfs)?;
         if scans_at_startup {
             info!("Performing scan");
             self.ipc_state.state.store(DaemonStateInfo::Scanning);
@@ -634,6 +655,21 @@ impl Daemon {
         Ok(stats.total_files == 0 && stats.total_directories == 0)
     }
 
+    /// Whether a configured drive among the `detected_ntfs` local NTFS volumes still has a volume
+    /// that a directory walk stored.
+    fn has_walk_volume_on_journal_drive(&self, detected_ntfs: &[char]) -> Result<bool> {
+        let Some(ref database) = self.database else {
+            return Ok(false);
+        };
+        let drives = configured_drives_for_paths(&self.config.daemon.paths, detected_ntfs);
+        Ok(database.get_all_volumes()?.iter().any(|volume| {
+            volume.is_walked()
+                && volume.volume_type != VolumeType::Network
+                && extract_drive_letter_from_str(&volume.mount_point)
+                    .is_some_and(|drive| drives.contains(&drive) && detected_ntfs.contains(&drive))
+        }))
+    }
+
     /// Start all monitors (USN Journal and file watcher).
     fn start_monitors(&mut self) {
         let ntfs_drives = detect_ntfs_volumes();
@@ -672,13 +708,9 @@ impl Daemon {
 
     /// Start USN Journal monitor for a specific drive.
     fn start_usn_monitor(&mut self, drive_letter: char) -> Result<()> {
-        // Get last USN from database
-        let last_usn = self
-            .database
-            .as_ref()
-            .and_then(|db| db.get_volume_last_usn(drive_letter).ok())
-            .flatten()
-            .unwrap_or(0);
+        let volume = self.mounted_volume(&read_volume_info(drive_letter)?.serial_number)?;
+        let volume_id = volume.as_ref().and_then(|volume| volume.id);
+        let last_usn = volume.and_then(|volume| volume.last_usn).unwrap_or(0);
 
         info!("Starting USN monitor for {drive_letter}:");
 
@@ -686,12 +718,32 @@ impl Daemon {
 
         let monitor = VolumeMonitor {
             usn_monitor: Some(usn_monitor),
+            volume_id,
             last_usn,
         };
 
         self.volume_monitors.insert(drive_letter, monitor);
 
         Ok(())
+    }
+
+    /// Find the indexed volume of the mounted disk with this serial number.
+    ///
+    /// A disk that is back at a drive letter another disk had in the meantime takes it over again,
+    /// which also replaces the cached directories of the other disk.
+    fn mounted_volume(&mut self, serial_number: &str) -> Result<Option<IndexedVolume>> {
+        let Some(ref database) = self.database else {
+            return Ok(None);
+        };
+        let Some(mut volume) = database.get_volume_by_serial(serial_number)? else {
+            return Ok(None);
+        };
+        if !volume.is_online {
+            volume.is_online = true;
+            database.upsert_volume(&volume)?;
+            self.build_path_cache()?;
+        }
+        Ok(Some(volume))
     }
 
     /// Start file watcher for non-NTFS paths.
@@ -824,7 +876,10 @@ impl Daemon {
 
             let mut bookmark_written = false;
             if !drive_failed && !read_failed && writes.has_database() {
-                match writes.update_volume_usn_by_drive(drive_letter, batch.next_usn) {
+                let written = self.drive_volume_id(drive_letter).map_or(Ok(false), |volume_id| {
+                    writes.update_volume_usn(volume_id, batch.next_usn)
+                });
+                match written {
                     Ok(_) => bookmark_written = true,
                     Err(error) => {
                         error!("Failed to update USN for drive {drive_letter}: {error}");
@@ -866,7 +921,7 @@ impl Daemon {
                     mft_reference: change.file_reference,
                 };
                 let path = self.path_cache.get(&key).map(str::to_string).or_else(|| {
-                    let volume_id = self.get_volume_id_for_path(Path::new(&format!("{drive_letter}:")))?;
+                    let volume_id = self.drive_volume_id(drive_letter)?;
                     writes
                         .get_path_by_mft_reference(volume_id, change.file_reference)
                         .ok()?
@@ -908,11 +963,15 @@ impl Daemon {
         if change.is_directory {
             applied &= self.update_directory_index(writes, drive_letter, change, &path);
         } else if change.is_rename_new() {
-            applied &= self.update_renamed_file(writes, change, &path);
+            applied &= self.update_renamed_file(writes, drive_letter, change, &path);
         }
         // Convert to event
         if let Some(event) = Self::usn_change_to_event(change, &path) {
-            applied &= self.handle_change_event_with_reference(writes, event, Some(change.file_reference));
+            let journal_file = JournalFile {
+                file_reference: change.file_reference,
+                volume_id: self.drive_volume_id(drive_letter),
+            };
+            applied &= self.handle_change_event_from(writes, event, Some(journal_file));
         }
         applied
     }
@@ -921,7 +980,7 @@ impl Daemon {
     ///
     /// Returns false when removing the indexed entries failed.
     fn remove_moved_out_of_index(&mut self, writes: &mut ChangeBatch, drive_letter: char, change: &UsnChange) -> bool {
-        let Some(volume_id) = self.get_volume_id_for_path(Path::new(&format!("{drive_letter}:"))) else {
+        let Some(volume_id) = self.drive_volume_id(drive_letter) else {
             return true;
         };
         if !writes.has_database() {
@@ -970,7 +1029,7 @@ impl Daemon {
             // so a directory that a walk indexed is found through its stored file reference.
             let old_path = if change.is_rename_new() {
                 self.path_cache.get(&key).map(str::to_string).or_else(|| {
-                    let volume_id = self.get_volume_id_for_path(Path::new(&path))?;
+                    let volume_id = self.journal_volume_id(drive_letter, &path)?;
                     writes
                         .get_path_by_mft_reference(volume_id, change.file_reference)
                         .ok()?
@@ -989,7 +1048,7 @@ impl Daemon {
             }
             self.path_cache.insert(key, path);
         } else if change.is_rename_new()
-            && let Some(volume_id) = self.get_volume_id_for_path(Path::new(&path))
+            && let Some(volume_id) = self.journal_volume_id(drive_letter, &path)
             && writes.has_database()
             && let Err(error) = writes.delete_file_by_mft_reference(volume_id, change.file_reference)
         {
@@ -1000,8 +1059,14 @@ impl Daemon {
     }
 
     /// Reconcile an indexed file moved or renamed to `path` using its MFT file reference.
-    fn update_renamed_file(&self, writes: &mut ChangeBatch, change: &UsnChange, path: &str) -> bool {
-        let Some(volume_id) = self.get_volume_id_for_path(Path::new(path)) else {
+    fn update_renamed_file(
+        &self,
+        writes: &mut ChangeBatch,
+        drive_letter: char,
+        change: &UsnChange,
+        path: &str,
+    ) -> bool {
+        let Some(volume_id) = self.journal_volume_id(drive_letter, path) else {
             return false;
         };
         if !writes.has_database() {
@@ -1045,7 +1110,7 @@ impl Daemon {
         let mut needs_rescan = false;
         let mut writes = self.begin_changes();
         for event in watcher_events {
-            needs_rescan |= !self.handle_change_event_with_reference(&mut writes, event, None);
+            needs_rescan |= !self.handle_change_event_from(&mut writes, event, None);
             writes.end_change();
         }
         needs_rescan |= !writes.finish();
@@ -1062,7 +1127,7 @@ impl Daemon {
         if !writes.has_database() {
             return false;
         }
-        let Some(volume_id) = self.get_volume_id_for_path(Path::new(&format!("{drive_letter}:"))) else {
+        let Some(volume_id) = self.drive_volume_id(drive_letter) else {
             error!("No indexed volume for USN deletions on {}:", drive_letter);
             return false;
         };
@@ -1105,7 +1170,7 @@ impl Daemon {
             return Some(format!("{drive_letter}:\\{name}"));
         }
 
-        if let Some(volume_id) = self.get_volume_id_for_path(Path::new(&format!("{drive_letter}:")))
+        if let Some(volume_id) = self.drive_volume_id(drive_letter)
             && let Ok(Some(parent_path)) = writes.get_path_by_mft_reference(volume_id, parent_reference)
         {
             return Some(format!("{parent_path}\\{name}"));
@@ -1140,7 +1205,7 @@ impl Daemon {
             self.path_cache.remove_subtree(drive_letter, path);
         } else if change.is_rename_new() {
             let old_path = self.path_cache.get(&key).map(str::to_string).or_else(|| {
-                let volume_id = self.get_volume_id_for_path(Path::new(path))?;
+                let volume_id = self.journal_volume_id(drive_letter, path)?;
                 writes
                     .get_path_by_mft_reference(volume_id, change.file_reference)
                     .ok()?
@@ -1189,7 +1254,11 @@ impl Daemon {
     #[cfg(test)]
     fn apply_change_event(&self, event: FileChangeEvent, file_reference: Option<u64>) -> bool {
         let mut writes = self.begin_changes();
-        let applied = self.handle_change_event_with_reference(&mut writes, event, file_reference);
+        let journal_file = file_reference.map(|file_reference| JournalFile {
+            file_reference,
+            volume_id: None,
+        });
+        let applied = self.handle_change_event_from(&mut writes, event, journal_file);
         writes.finish() && applied
     }
 
@@ -1204,27 +1273,29 @@ impl Daemon {
         ChangeBatch::new(self.database.clone(), Arc::clone(&self.ipc_state), self.batch_limits)
     }
 
-    /// Apply a filesystem change event with an optional NTFS MFT reference to the index through `writes`.
-    fn handle_change_event_with_reference(
+    /// Apply a filesystem change event to the index through `writes`.
+    ///
+    /// An event that comes from a journal record also carries the file the record is about.
+    fn handle_change_event_from(
         &self,
         writes: &mut ChangeBatch,
         event: FileChangeEvent,
-        file_reference: Option<u64>,
+        journal_file: Option<JournalFile>,
     ) -> bool {
         if !writes.has_database() {
             return false;
         }
 
         match event {
-            FileChangeEvent::Created(path) => self.handle_created_event(writes, &path, file_reference),
-            FileChangeEvent::Modified(path) => self.handle_modified_event(writes, &path, file_reference),
+            FileChangeEvent::Created(path) => self.handle_created_event(writes, &path, journal_file),
+            FileChangeEvent::Modified(path) => self.handle_modified_event(writes, &path, journal_file),
             FileChangeEvent::Deleted(path) => self.handle_deleted_event(writes, &path),
-            FileChangeEvent::Renamed { from, to } => self.handle_renamed_event(writes, &from, &to, file_reference),
+            FileChangeEvent::Renamed { from, to } => self.handle_renamed_event(writes, &from, &to, journal_file),
         }
     }
 
     /// Index a newly created file or populated directory tree.
-    fn handle_created_event(&self, writes: &mut ChangeBatch, path: &Path, file_reference: Option<u64>) -> bool {
+    fn handle_created_event(&self, writes: &mut ChangeBatch, path: &Path, journal_file: Option<JournalFile>) -> bool {
         debug!("File created: {}", path.display());
         let Some(path_str) = path.to_str() else {
             warn!("Skipping non-UTF-8 created path: {}", path.display());
@@ -1234,7 +1305,7 @@ impl Daemon {
             return true;
         }
 
-        let Some(volume_id) = self.get_volume_id_for_path(path) else {
+        let Some(volume_id) = self.event_volume_id(journal_file, path) else {
             trace!("No volume found for path: {}", path.display());
             return false;
         };
@@ -1243,7 +1314,7 @@ impl Daemon {
             return true;
         };
         let mut entry = FileEntry::from_metadata(volume_id, path, &metadata);
-        entry.mft_reference = file_reference;
+        entry.mft_reference = journal_file.map(|file| file.file_reference);
 
         if let Err(error) = writes.insert_file(&entry) {
             error!("Failed to insert file {}: {}", path.display(), error);
@@ -1254,7 +1325,7 @@ impl Daemon {
     }
 
     /// Refresh metadata for a modified entry, or delete it if it is already gone.
-    fn handle_modified_event(&self, writes: &mut ChangeBatch, path: &Path, file_reference: Option<u64>) -> bool {
+    fn handle_modified_event(&self, writes: &mut ChangeBatch, path: &Path, journal_file: Option<JournalFile>) -> bool {
         debug!("File modified: {}", path.display());
         let Some(path_str) = path.to_str() else {
             warn!("Skipping non-UTF-8 modified path: {}", path.display());
@@ -1265,12 +1336,12 @@ impl Daemon {
                 if !self.should_index_path(path_str) {
                     return true;
                 }
-                let Some(volume_id) = self.get_volume_id_for_path(path) else {
+                let Some(volume_id) = self.event_volume_id(journal_file, path) else {
                     trace!("No volume found for modified path: {}", path.display());
                     return false;
                 };
                 let mut entry = FileEntry::from_metadata(volume_id, path, &metadata);
-                entry.mft_reference = file_reference;
+                entry.mft_reference = journal_file.map(|file| file.file_reference);
                 if let Err(error) = writes.insert_file(&entry) {
                     error!("Failed to update modified file {}: {}", path.display(), error);
                     return false;
@@ -1288,7 +1359,7 @@ impl Daemon {
         writes: &mut ChangeBatch,
         from: &Path,
         to: &Path,
-        file_reference: Option<u64>,
+        journal_file: Option<JournalFile>,
     ) -> bool {
         debug!("File renamed: {} -> {}", from.display(), to.display());
 
@@ -1323,14 +1394,14 @@ impl Daemon {
             return false;
         }
 
-        let Some(volume_id) = self.get_volume_id_for_path(to) else {
+        let Some(volume_id) = self.event_volume_id(journal_file, to) else {
             trace!("No volume found for renamed path: {}", to.display());
             return false;
         };
 
         if let Some(metadata) = to_metadata {
             let mut entry = FileEntry::from_metadata(volume_id, to, &metadata);
-            entry.mft_reference = file_reference;
+            entry.mft_reference = journal_file.map(|file| file.file_reference);
 
             if let Err(error) = writes.insert_file(&entry) {
                 error!("Failed to insert renamed file {}: {}", to.display(), error);
@@ -1356,7 +1427,7 @@ impl Daemon {
         let reads_references = self
             .database
             .as_ref()
-            .is_some_and(|database| database.is_on_ntfs_volume(&root_dir.to_string_lossy()).unwrap_or(false));
+            .is_some_and(|database| database.is_ntfs_volume(volume_id).unwrap_or(false));
 
         while let Some(current_dir) = stack.pop() {
             writes.flush_if_due();
@@ -1422,6 +1493,27 @@ impl Daemon {
             return false;
         }
         ok
+    }
+
+    /// The index volume that the journal records of `drive_letter` are about.
+    fn drive_volume_id(&self, drive_letter: char) -> Option<i64> {
+        self.volume_monitors
+            .get(&drive_letter)
+            .and_then(|monitor| monitor.volume_id)
+            .or_else(|| self.get_volume_id_for_path(Path::new(&format!("{drive_letter}:"))))
+    }
+
+    /// The index volume of a journal record of `drive_letter` that resolved to `path`.
+    fn journal_volume_id(&self, drive_letter: char, path: &str) -> Option<i64> {
+        self.drive_volume_id(drive_letter)
+            .or_else(|| self.get_volume_id_for_path(Path::new(path)))
+    }
+
+    /// The index volume that a change of `path` is written to.
+    fn event_volume_id(&self, journal_file: Option<JournalFile>, path: &Path) -> Option<i64> {
+        journal_file
+            .and_then(|file| file.volume_id)
+            .or_else(|| self.get_volume_id_for_path(path))
     }
 
     /// Get the most specific indexed volume ID for `path` using component-aware mount matching.
@@ -1926,7 +2018,7 @@ mod tests {
 
         let mut writes = daemon.begin_changes();
         assert!(
-            daemon.update_renamed_file(&mut writes, &change, "C:\\Docs\\saved.txt"),
+            daemon.update_renamed_file(&mut writes, 'C', &change, "C:\\Docs\\saved.txt"),
             "a rename over an indexed file must not request a rescan"
         );
         assert!(writes.finish());
@@ -2492,6 +2584,7 @@ mod tests {
             'C',
             VolumeMonitor {
                 usn_monitor: None,
+                volume_id: None,
                 last_usn: 100,
             },
         );
@@ -2682,6 +2775,7 @@ mod tests {
             'C',
             VolumeMonitor {
                 usn_monitor: None,
+                volume_id: None,
                 last_usn: 0,
             },
         );
@@ -2719,6 +2813,7 @@ mod tests {
             'C',
             VolumeMonitor {
                 usn_monitor: None,
+                volume_id: None,
                 last_usn: 0,
             },
         );
@@ -2741,6 +2836,7 @@ mod tests {
             'C',
             VolumeMonitor {
                 usn_monitor: None,
+                volume_id: None,
                 last_usn: 0,
             },
         );
@@ -2748,6 +2844,7 @@ mod tests {
             'D',
             VolumeMonitor {
                 usn_monitor: None,
+                volume_id: None,
                 last_usn: 0,
             },
         );
@@ -3773,6 +3870,7 @@ mod tests {
     fn test_volume_monitor_without_usn() {
         let monitor = VolumeMonitor {
             usn_monitor: None,
+            volume_id: None,
             last_usn: 0,
         };
         assert!(monitor.usn_monitor.is_none());
@@ -3783,6 +3881,7 @@ mod tests {
     fn test_volume_monitor_last_usn_tracking() {
         let mut monitor = VolumeMonitor {
             usn_monitor: None,
+            volume_id: None,
             last_usn: 0,
         };
         monitor.last_usn = 12345;
@@ -4761,6 +4860,7 @@ mod test_auto_detected_drive_monitoring {
             'C',
             VolumeMonitor {
                 usn_monitor: None,
+                volume_id: None,
                 last_usn: 0,
             },
         );
@@ -4770,6 +4870,7 @@ mod test_auto_detected_drive_monitoring {
             'D',
             VolumeMonitor {
                 usn_monitor: None,
+                volume_id: None,
                 last_usn: 0,
             },
         );
@@ -5742,9 +5843,15 @@ mod test_change_batch_equivalence {
 
     #[cfg(windows)]
     #[test]
-    fn creates_walks_and_a_failed_insert_match_a_commit_per_change() {
-        /// Reference of the cached directory whose volume the database does not have.
+    fn creates_walks_and_a_failed_move_match_a_commit_per_change() {
+        /// Reference of the cached directory that the daemon holds a volume mount for that the database does not have.
         const STALE: u64 = 205;
+
+        /// Reference of an indexed directory.
+        const MOVED: u64 = 208;
+
+        /// Reference of a cached directory on a drive that has no indexed volume.
+        const OTHER_DRIVE: u64 = 900;
 
         let temp = tempdir().unwrap();
         let root = temp.path().join("root");
@@ -5764,7 +5871,7 @@ mod test_change_batch_equivalence {
         let drive_letter = root_path.chars().next().unwrap().to_ascii_uppercase();
 
         let mut config = Config::default();
-        config.daemon.paths = vec![root_path.clone()];
+        config.daemon.paths = vec![root_path.clone(), "Q:\\Other".into()];
         let scenario = Scenario {
             config,
             drive_letter,
@@ -5772,8 +5879,13 @@ mod test_change_batch_equivalence {
                 file(203, &path("before.txt")),
                 file(206, &path("modified.txt")),
                 file(207, &path("gone.txt")),
+                directory(MOVED, &path("moved")),
             ],
-            cached: vec![directory(ROOT, &root_path), directory(STALE, &path("Stale"))],
+            cached: vec![
+                directory(ROOT, &root_path),
+                directory(STALE, &path("Stale")),
+                directory(OTHER_DRIVE, "Q:\\Other"),
+            ],
             stale_mounts: vec![VolumeMount {
                 volume_id: 999,
                 mount_point: path("Stale"),
@@ -5787,8 +5899,10 @@ mod test_change_batch_equivalence {
                 // A renamed file that exists at its new path.
                 record(203, ROOT, "before.txt", RENAME_OLD, false),
                 record(203, ROOT, "renamed.txt", RENAME_NEW, false),
-                // A file created on a volume the database does not have, whose insert fails.
+                // A file created below a stale mount, which belongs to the volume of the drive.
                 record(204, STALE, "x.txt", CREATE, false),
+                // A directory moved to a drive that has no indexed volume, which the database rejects.
+                record(MOVED, OTHER_DRIVE, "moved", RENAME_NEW, true),
                 // A file that grew, and a file that is gone from the disk.
                 record(206, ROOT, "modified.txt", MODIFY, false),
                 record(207, ROOT, "gone.txt", MODIFY, false),
@@ -5800,9 +5914,11 @@ mod test_change_batch_equivalence {
 
         let (per_change, batched) = assert_equivalent(&scenario);
 
-        assert!(batched.state.needs_rescan, "the failed insert asks for a rescan");
+        assert!(batched.state.needs_rescan, "the failed move asks for a rescan");
         assert_eq!(batched.state.bookmark, None);
         let mut expected = vec![
+            path("Stale\\x.txt"),
+            path("moved"),
             path("incoming"),
             path("incoming\\a.txt"),
             path("incoming\\late.txt"),
@@ -5823,5 +5939,212 @@ mod test_change_batch_equivalence {
         assert_eq!(modified.size, 15);
         assert_eq!(batched.commits, 1);
         assert!(per_change.commits > batched.commits);
+    }
+}
+
+#[cfg(test)]
+mod test_journal_volumes {
+    use super::*;
+
+    const FILE: u64 = 300;
+    const ROOT: u64 = 5;
+    const DELETE: u32 = 0x0000_0200;
+
+    fn record(name: &str, reason: u32) -> UsnChange {
+        UsnChange {
+            usn: 1,
+            file_reference: FILE,
+            parent_reference: ROOT,
+            name: name.into(),
+            reason,
+            attributes: 0x20,
+            is_directory: false,
+        }
+    }
+
+    /// A daemon with two volume rows at "D:", as an index from before volumes were retired can hold them.
+    fn daemon_with_two_volumes_at_d() -> (Daemon, i64, i64) {
+        let mut config = Config::default();
+        config.daemon.paths = vec!["D:".into()];
+        let mut daemon = Daemon::new(config, DaemonOptions::default());
+        let database = Database::open_in_memory().unwrap();
+        let mut ids = Vec::new();
+        for (serial, usn) in [("FIRST", 100), ("SECOND", 200)] {
+            let volume_id = database
+                .upsert_volume(&IndexedVolume::new(serial.into(), "D:".into(), VolumeType::Ntfs))
+                .unwrap();
+            database.update_volume_usn(volume_id, usn).unwrap();
+            ids.push(volume_id);
+        }
+        database.set_volume_online(ids[0], true).unwrap();
+        daemon.database = Some(Arc::new(database));
+        daemon.build_path_cache().unwrap();
+        (daemon, ids[0], ids[1])
+    }
+
+    fn insert_file(daemon: &Daemon, volume_id: i64, path: &str) {
+        let name = path.rsplit('\\').next().unwrap();
+        let mut entry = FileEntry::new(volume_id, name.into(), path.into(), false);
+        entry.mft_reference = Some(FILE);
+        daemon.database.as_ref().unwrap().insert_file(&entry).unwrap();
+    }
+
+    #[test]
+    fn monitor_reads_the_bookmark_of_the_mounted_serial() {
+        let (mut daemon, first, second) = daemon_with_two_volumes_at_d();
+
+        for (serial, volume_id, usn) in [("SECOND", second, 200), ("FIRST", first, 100)] {
+            let volume = daemon.mounted_volume(serial).unwrap().unwrap();
+            assert_eq!((volume.id, volume.last_usn), (Some(volume_id), Some(usn)));
+        }
+        assert!(daemon.mounted_volume("UNKNOWN").unwrap().is_none());
+    }
+
+    #[test]
+    fn disk_that_is_back_takes_its_drive_letter_over() {
+        let (mut daemon, first, second) = daemon_with_two_volumes_at_d();
+        daemon
+            .database
+            .as_ref()
+            .unwrap()
+            .set_volume_online(first, false)
+            .unwrap();
+
+        let volume = daemon.mounted_volume("FIRST").unwrap().unwrap();
+
+        assert_eq!((volume.id, volume.last_usn), (Some(first), Some(100)));
+        let database = daemon.database.as_ref().unwrap();
+        assert!(database.get_volume_by_serial("FIRST").unwrap().unwrap().is_online);
+        assert!(!database.get_volume_by_serial("SECOND").unwrap().unwrap().is_online);
+        assert_eq!(daemon.get_volume_id_for_path(Path::new("D:\\a.txt")), Some(first));
+        assert_ne!(first, second);
+    }
+
+    #[test]
+    fn poll_changes_only_the_volume_of_the_monitor() {
+        let (mut daemon, first, second) = daemon_with_two_volumes_at_d();
+        insert_file(&daemon, first, "D:\\first.txt");
+        insert_file(&daemon, second, "D:\\second.txt");
+        daemon.volume_monitors.insert(
+            'D',
+            VolumeMonitor {
+                usn_monitor: None,
+                volume_id: Some(second),
+                last_usn: 200,
+            },
+        );
+
+        let needs_rescan = daemon.apply_usn_batches(
+            vec![DriveUsnBatch {
+                drive_letter: 'D',
+                changes: vec![record("second.txt", DELETE)],
+                next_usn: 250,
+            }],
+            false,
+        );
+
+        assert!(!needs_rescan);
+        let database = daemon.database.as_ref().unwrap();
+        assert_eq!(database.get_volume_usn(first).unwrap(), Some(100));
+        assert_eq!(database.get_volume_usn(second).unwrap(), Some(250));
+        assert!(database.get_file_by_path("D:\\first.txt").unwrap().is_some());
+        assert!(database.get_file_by_path("D:\\second.txt").unwrap().is_none());
+    }
+
+    #[test]
+    fn walk_volume_on_a_journal_drive_asks_for_a_startup_scan() {
+        let mut config = Config::default();
+        config.daemon.paths = vec!["D:\\Data".into(), "E:\\Share".into(), "F:".into()];
+        let mut daemon = Daemon::new(config, DaemonOptions::default());
+        let database = Arc::new(Database::open_in_memory().unwrap());
+        daemon.database = Some(Arc::clone(&database));
+        database
+            .upsert_volume(&IndexedVolume::new("DRIVE".into(), "D:".into(), VolumeType::Ntfs))
+            .unwrap();
+        database
+            .upsert_volume(&IndexedVolume::new_walked("E:\\Share", VolumeType::Network))
+            .unwrap();
+        database
+            .upsert_volume(&IndexedVolume::new_walked("F:\\", VolumeType::Local))
+            .unwrap();
+        assert!(!daemon.has_walk_volume_on_journal_drive(&['D', 'E']).unwrap());
+        assert!(daemon.has_walk_volume_on_journal_drive(&['D', 'F']).unwrap());
+
+        database
+            .upsert_volume(&IndexedVolume::new_walked("D:\\Data", VolumeType::Local))
+            .unwrap();
+        assert!(daemon.has_walk_volume_on_journal_drive(&['D', 'E']).unwrap());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn records_below_a_walk_volume_leave_no_row_behind() {
+        use std::fs;
+
+        const PARENT: u64 = 301;
+        const CREATE: u32 = 0x0000_0100;
+        const RENAME_OLD: u32 = 0x0000_1000;
+        const RENAME_NEW: u32 = 0x0000_2000;
+
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path().to_string_lossy().into_owned();
+        let drive_letter = data.chars().next().unwrap().to_ascii_uppercase();
+        let mut config = Config::default();
+        config.daemon.paths = vec![data.clone()];
+        let mut daemon = Daemon::new(config, DaemonOptions::default());
+        let database = Arc::new(Database::open_in_memory().unwrap());
+        daemon.database = Some(Arc::clone(&database));
+        let drive = database
+            .upsert_volume(&IndexedVolume::new(
+                "DRIVE".into(),
+                format!("{drive_letter}:"),
+                VolumeType::Ntfs,
+            ))
+            .unwrap();
+        database
+            .upsert_volume(&IndexedVolume::new_walked(&data, VolumeType::Local))
+            .unwrap();
+        daemon.build_path_cache().unwrap();
+        daemon.path_cache.insert(
+            DirectoryCacheKey {
+                drive_letter,
+                mft_reference: PARENT,
+            },
+            data,
+        );
+        let mut poll = |name: &str, reasons: &[(&str, u32)]| {
+            let changes = reasons
+                .iter()
+                .map(|(name, reason)| UsnChange {
+                    parent_reference: PARENT,
+                    ..record(name, *reason)
+                })
+                .collect();
+            let batch = DriveUsnBatch {
+                drive_letter,
+                changes,
+                next_usn: 1_000,
+            };
+            assert!(!daemon.apply_usn_batches(vec![batch], false), "{name}");
+            let rows: Vec<(String, i64)> = database
+                .get_all_files()
+                .unwrap()
+                .into_iter()
+                .map(|entry| (entry.name, entry.volume_id))
+                .collect();
+            rows
+        };
+
+        fs::write(temp.path().join("a.txt"), "a").unwrap();
+        assert_eq!(poll("create", &[("a.txt", CREATE)]), [("a.txt".to_string(), drive)]);
+
+        fs::rename(temp.path().join("a.txt"), temp.path().join("b.txt")).unwrap();
+        assert_eq!(
+            poll("rename", &[("a.txt", RENAME_OLD), ("b.txt", RENAME_NEW)]),
+            [("b.txt".to_string(), drive)]
+        );
+
+        fs::remove_file(temp.path().join("b.txt")).unwrap();
+        assert_eq!(poll("delete", &[("b.txt", DELETE)]), []);
     }
 }
