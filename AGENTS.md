@@ -251,7 +251,7 @@ so that benchmarks can import them directly without duplicating code.
 - `crates/filefind-common/benches/walk.rs` - Directory walks of generated trees,
   locally and with a per-directory delay that models a network share,
   including a tree with one slow directory at every depth,
-  and reading the sizes of 10 000 files on one thread and on the default size thread count
+  and reading the sizes and times of 10 000 files on one thread and on the default size thread count
 - `crates/filefind-web/benches/analytics.rs` - Single-pass `MemoryIndex` analytics aggregation,
   directory rollup drilldown, and filtered paginated search on 100 000 generated entries
 - `crates/filemove/benches/transfer.rs` - Whole jobs of 5000 small files with 1 to 16 threads,
@@ -579,7 +579,7 @@ A binary only crate keeps its binary in `src/main.rs`.
     behind the `ipc` feature (overridable with `FILEFIND_IPC_PATH`)
   - `types.rs` - File entries, volumes, and file change events
   - `walk.rs` - Parallel directory walker for roots without a readable MFT,
-    and the parallel file size reader of MFT scans, behind the `walk` feature
+    and the parallel reader of the file sizes and times of MFT scans, behind the `walk` feature
   - `web_health.rs` - Probing a running web dashboard and deciding whether it can be reused,
     behind the `web-health` feature
     - `crates/filefind-cli/` → `filefind` - Search the index, find duplicates, move matching files,

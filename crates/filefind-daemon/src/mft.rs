@@ -20,7 +20,7 @@ use anyhow::Context;
 use anyhow::{Result, bail};
 use filefind_common::scope::has_system_component;
 use filefind_common::types::{FileEntry, IndexedVolume};
-use filefind_common::walk::{DEFAULT_SIZE_THREADS, fill_file_sizes};
+use filefind_common::walk::{DEFAULT_METADATA_THREADS, FileMetadata, fill_file_metadata};
 #[cfg(windows)]
 use tracing::debug;
 
@@ -412,7 +412,10 @@ impl MftScanner {
         }
 
         // Get the actual file size of the kept non-directories
-        fill_file_sizes(&mut file_entries, DEFAULT_SIZE_THREADS, file_size)?;
+        fill_file_metadata(&mut file_entries, DEFAULT_METADATA_THREADS, |path| FileMetadata {
+            size: file_size(path),
+            ..FileMetadata::default()
+        })?;
 
         Ok(file_entries)
     }

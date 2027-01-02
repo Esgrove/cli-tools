@@ -18,8 +18,8 @@ use criterion::{BatchSize, BenchmarkId, Criterion, Throughput, criterion_group, 
 use filefind_common::IndexScope;
 use filefind_common::types::FileEntry;
 use filefind_common::walk::{
-    DEFAULT_SIZE_THREADS, DEFAULT_WALK_THREADS, DirectoryItem, DirectoryReader, FileSystemReader, fill_file_sizes,
-    walk_directory_with,
+    DEFAULT_METADATA_THREADS, DEFAULT_WALK_THREADS, DirectoryItem, DirectoryReader, FileMetadata, FileSystemReader,
+    fill_file_metadata, walk_directory_with,
 };
 
 /// Delay of every directory read in the network models.
@@ -95,9 +95,16 @@ fn size_tree() -> TempTree {
     tree
 }
 
-/// Size of the file at `path` from the file system, or 0 when it cannot be read.
-fn metadata_size(path: &str) -> u64 {
-    fs::metadata(path).map_or(0, |metadata| metadata.len())
+/// Size and times of the file at `path`, or the default when it cannot be read.
+fn read_metadata(path: &str) -> FileMetadata {
+    fs::metadata(path).map_or_else(
+        |_| FileMetadata::default(),
+        |metadata| FileMetadata {
+            size: metadata.len(),
+            created_time: metadata.created().ok(),
+            modified_time: metadata.modified().ok(),
+        },
+    )
 }
 
 /// Scope that indexes only the root of `tree`.
@@ -130,9 +137,10 @@ fn bench_walk(c: &mut Criterion) {
     group.finish();
 }
 
-/// Benchmark reading the size of every file of a walked tree on one thread and on the default thread count.
+/// Benchmark reading the size and the times of every file of a walked tree on one thread
+/// and on the default thread count.
 ///
-/// This is the size pass of an MFT scan, whose enumeration returns names without sizes.
+/// This is the metadata pass of an MFT scan, whose enumeration returns only names.
 fn bench_file_sizes(c: &mut Criterion) {
     let tree = size_tree();
     let scope = scope_for(&tree);
@@ -146,11 +154,11 @@ fn bench_file_sizes(c: &mut Criterion) {
     let mut group = c.benchmark_group("walk/file_sizes");
     group.sample_size(20);
     group.throughput(Throughput::Elements(file_count as u64));
-    for threads in [1, DEFAULT_SIZE_THREADS] {
+    for threads in [1, DEFAULT_METADATA_THREADS] {
         group.bench_function(BenchmarkId::new("threads", threads), |bench| {
             bench.iter_batched_ref(
                 || entries.clone(),
-                |sized| fill_file_sizes(black_box(sized), threads, metadata_size).expect("read sizes"),
+                |sized| fill_file_metadata(black_box(sized), threads, read_metadata).expect("read sizes"),
                 BatchSize::LargeInput,
             );
         });

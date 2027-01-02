@@ -5,8 +5,8 @@
 //! and returns the entries as [`ScanEntry`] values sorted by path.
 //! The [`DirectoryReader`] trait lets tests and benchmarks replace the file system,
 //! for example to model the latency of a network share.
-//! [`fill_file_sizes`] reads the sizes of already listed entries on a pool of the same kind,
-//! for scans whose listing carries no sizes, such as an MFT enumeration.
+//! [`fill_file_metadata`] reads the sizes and times of already listed entries on a pool of the same kind,
+//! for scans whose listing carries neither, such as an MFT enumeration.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -28,11 +28,11 @@ use crate::types::FileEntry;
 /// so more threads than cores hide HDD seek and network round trip latency.
 pub const DEFAULT_WALK_THREADS: usize = 32;
 
-/// Default number of file sizes read at the same time.
+/// Default number of files whose size and times are read at the same time.
 ///
-/// A size read of a cached file is kernel work that contends on shared locks.
+/// A metadata read of a cached file is kernel work that contends on shared locks.
 /// On a 16 core machine the reads are fastest on 6 to 8 threads, and slower again on more.
-pub const DEFAULT_SIZE_THREADS: usize = 8;
+pub const DEFAULT_METADATA_THREADS: usize = 8;
 
 /// Entry from a directory walk.
 #[derive(Debug, Clone)]
@@ -54,6 +54,21 @@ pub struct ScanEntry {
 
     /// Creation time.
     pub created: Option<SystemTime>,
+}
+
+/// Size and times of a file, read for an entry that was listed without them.
+///
+/// The default stands for a file that cannot be read.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FileMetadata {
+    /// File size in bytes.
+    pub size: u64,
+
+    /// Creation time.
+    pub created_time: Option<SystemTime>,
+
+    /// Last modified time.
+    pub modified_time: Option<SystemTime>,
 }
 
 /// One entry a [`DirectoryReader`] listed, with the metadata the walk keeps.
@@ -310,36 +325,39 @@ pub fn walk_directory_report_with(
     })
 }
 
-/// Set the size of every file in `entries` to what `file_size` returns for its full path.
+/// Set the size and the times of every file in `entries` to what `read_metadata` returns for its full path.
 ///
-/// Directories keep the size they have, and `file_size` is never called for them.
-/// Each size is one file system call that mostly waits on the kernel or the disk,
+/// Directories keep what they have, and `read_metadata` is never called for them.
+/// Each read is one file system call that mostly waits on the kernel or the disk,
 /// so the calls run side by side on a dedicated pool of `threads` threads,
 /// which also keeps them off the shared pool that answers searches.
-/// With one thread the sizes are read on the calling thread in entry order.
+/// With one thread the files are read on the calling thread in entry order.
 ///
 /// # Errors
 /// Returns an error if the thread pool cannot start.
-pub fn fill_file_sizes(
+pub fn fill_file_metadata(
     entries: &mut [FileEntry],
     threads: usize,
-    file_size: impl Fn(&str) -> u64 + Sync,
+    read_metadata: impl Fn(&str) -> FileMetadata + Sync,
 ) -> Result<()> {
-    let read_size = |entry: &mut FileEntry| {
+    let read_entry = |entry: &mut FileEntry| {
         if !entry.is_directory {
-            entry.size = file_size(&entry.full_path);
+            let metadata = read_metadata(&entry.full_path);
+            entry.size = metadata.size;
+            entry.created_time = metadata.created_time;
+            entry.modified_time = metadata.modified_time;
         }
     };
     if threads <= 1 {
-        entries.iter_mut().for_each(read_size);
+        entries.iter_mut().for_each(read_entry);
         return Ok(());
     }
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(threads)
-        .thread_name(|index| format!("filefind-size-{index}"))
+        .thread_name(|index| format!("filefind-metadata-{index}"))
         .build()
-        .context("Failed to start the file size thread pool")?;
-    pool.install(|| entries.par_iter_mut().for_each(read_size));
+        .context("Failed to start the file metadata thread pool")?;
+    pool.install(|| entries.par_iter_mut().for_each(read_entry));
     Ok(())
 }
 
@@ -872,7 +890,9 @@ mod test_walk_order {
 }
 
 #[cfg(test)]
-mod test_fill_file_sizes {
+mod test_fill_file_metadata {
+    use std::time::Duration;
+
     use super::*;
 
     /// Size every entry holds before its size is read.
@@ -901,10 +921,17 @@ mod test_fill_file_sizes {
         entries
     }
 
-    /// Size a fake file system reports for `path`, which differs between the generated paths.
-    fn fake_size(path: &str) -> u64 {
-        path.bytes()
-            .fold(0_u64, |size, byte| size.wrapping_mul(31).wrapping_add(u64::from(byte)))
+    /// What a fake file system reports for `path`, which differs between the generated paths.
+    fn fake_metadata(path: &str) -> FileMetadata {
+        let size = path
+            .bytes()
+            .fold(0_u64, |size, byte| size.wrapping_mul(31).wrapping_add(u64::from(byte)));
+        let created = SystemTime::UNIX_EPOCH + Duration::from_secs(size % 1_000_000);
+        FileMetadata {
+            size,
+            created_time: Some(created),
+            modified_time: Some(created + Duration::from_secs(60)),
+        }
     }
 
     /// The full paths of the files in `entries`, in entry order.
@@ -920,34 +947,40 @@ mod test_fill_file_sizes {
     fn empty_entries_need_no_reads() {
         for threads in [0, 1, 8] {
             let mut entries = Vec::new();
-            fill_file_sizes(&mut entries, threads, |_| unreachable!("no entry to read")).unwrap();
+            fill_file_metadata(&mut entries, threads, |_| unreachable!("no entry to read")).unwrap();
             assert_eq!(entries, Vec::new());
         }
     }
 
     #[test]
-    fn every_thread_count_gives_the_sizes_of_a_sequential_read() {
+    fn every_thread_count_gives_the_sizes_and_times_of_a_sequential_read() {
         let mut expected = mixed_entries(1000);
         for entry in &mut expected {
             if !entry.is_directory {
-                entry.size = fake_size(&entry.full_path);
+                let metadata = fake_metadata(&entry.full_path);
+                entry.size = metadata.size;
+                entry.created_time = metadata.created_time;
+                entry.modified_time = metadata.modified_time;
             }
         }
         for threads in [0, 1, 2, 8, 32] {
             let mut entries = mixed_entries(1000);
-            fill_file_sizes(&mut entries, threads, fake_size).unwrap();
+            fill_file_metadata(&mut entries, threads, fake_metadata).unwrap();
             assert_eq!(entries, expected, "{threads} threads");
         }
     }
 
     #[test]
-    fn sizes_are_read_once_per_file_and_never_for_directories() {
+    fn metadata_is_read_once_per_file_and_never_for_directories() {
         for threads in [1, 8] {
             let mut entries = mixed_entries(200);
             let requests = Mutex::new(Vec::new());
-            fill_file_sizes(&mut entries, threads, |path| {
+            fill_file_metadata(&mut entries, threads, |path| {
                 requests.lock().unwrap().push(path.to_string());
-                7
+                FileMetadata {
+                    size: 7,
+                    ..FileMetadata::default()
+                }
             })
             .unwrap();
             let mut requested = requests.into_inner().unwrap();
@@ -967,9 +1000,9 @@ mod test_fill_file_sizes {
     fn one_thread_reads_in_entry_order() {
         let mut entries = mixed_entries(50);
         let requests = Mutex::new(Vec::new());
-        fill_file_sizes(&mut entries, 1, |path| {
+        fill_file_metadata(&mut entries, 1, |path| {
             requests.lock().unwrap().push(path.to_string());
-            0
+            FileMetadata::default()
         })
         .unwrap();
         assert_eq!(requests.into_inner().unwrap(), file_paths(&entries));
