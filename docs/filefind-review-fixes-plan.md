@@ -1047,6 +1047,11 @@ Both items concern other accounts and other programs on the same computer.
   and that `filefind.toml` lists every option of `config.rs`.
   Report what could not run on this host as not checked, never as passed.
 
+  State on 2027-01-02: every check above passes on Windows, and the benchmarks show no slower search.
+  The mutation runs covered the lines that the tasks changed, 84 mutants, and every viable one is caught.
+  The full presets did not run, since their build copies need more free disk space than this computer has.
+  The tests on macOS or Linux are not checked and keep this task open.
+
 ## Order of work
 
 1. Task 1, since it is the only finding that loses files, and it is small.
