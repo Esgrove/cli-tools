@@ -166,7 +166,11 @@ impl LaunchRequest {
     /// Forget the files that were cut, so they are not pasted twice.
     #[cfg_attr(
         not(windows),
-        expect(clippy::unused_self, reason = "only Windows has a clipboard with cut files")
+        expect(
+            clippy::unused_self,
+            clippy::missing_const_for_fn,
+            reason = "only Windows has a clipboard with cut files"
+        )
     )]
     fn finish(&self) {
         #[cfg(windows)]

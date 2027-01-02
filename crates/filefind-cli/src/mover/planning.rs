@@ -147,6 +147,21 @@ pub(super) fn resolve_destination(destination: &Path) -> Result<PathBuf> {
     }
 }
 
+/// Filter files to determine which ones need to be moved.
+///
+/// Removes files already in the destination directory or its subdirectories
+/// and handles duplicate filenames by keeping only the first occurrence.
+/// When `force_overwrite` is false, also skips files whose name already exists at the destination.
+#[cfg(test)]
+pub(super) fn filter_files<'a>(
+    files: &'a [FileEntry],
+    destination: &Path,
+    force_overwrite: bool,
+) -> FilterResult<'a, FileEntry> {
+    let case_sensitive = destination_is_case_sensitive(destination);
+    filter_files_with_case_sensitivity(files, destination, force_overwrite, case_sensitive)
+}
+
 /// Normalize a canonicalized destination path back to drive-letter form.
 ///
 /// On Windows, [`std::path::Path::canonicalize`]
@@ -198,17 +213,6 @@ fn filter_candidates_with_case_sensitivity<'a>(
         |candidate| candidate.source_path.as_path(),
         |candidate| candidate.display_path.as_str(),
     )
-}
-
-/// Filter files to determine which ones need to be moved.
-///
-/// Removes files already in the destination directory or its subdirectories
-/// and handles duplicate filenames by keeping only the first occurrence.
-/// When `force_overwrite` is false, also skips files whose name already exists at the destination.
-#[cfg(test)]
-fn filter_files<'a>(files: &'a [FileEntry], destination: &Path, force_overwrite: bool) -> FilterResult<'a, FileEntry> {
-    let case_sensitive = destination_is_case_sensitive(destination);
-    filter_files_with_case_sensitivity(files, destination, force_overwrite, case_sensitive)
 }
 
 /// Filter file entries with explicit destination case sensitivity.

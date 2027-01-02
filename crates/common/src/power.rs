@@ -38,7 +38,7 @@ impl PowerRequest {
     /// Returns an error if the operating system refuses the request.
     #[cfg_attr(
         not(windows),
-        expect(clippy::unnecessary_wraps, reason = "the request can only be refused on Windows")
+        expect(clippy::missing_const_for_fn, reason = "the Windows body calls non-const functions")
     )]
     pub fn new(reason: &str) -> io::Result<Self> {
         #[cfg(windows)]
@@ -79,11 +79,7 @@ impl PowerRequest {
     /// Returns an error if the operating system refuses the change.
     #[cfg_attr(
         not(windows),
-        expect(
-            clippy::unnecessary_wraps,
-            clippy::missing_const_for_fn,
-            reason = "the request can only be refused on Windows"
-        )
+        expect(clippy::missing_const_for_fn, reason = "the Windows body calls non-const functions")
     )]
     pub fn set_active(&mut self, is_active: bool) -> io::Result<()> {
         // Windows counts the calls, so a repeated one would need a second call to take it back.

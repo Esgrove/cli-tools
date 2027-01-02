@@ -1927,6 +1927,7 @@ mod test_safe_moves_unix {
     use indicatif::ProgressBar;
     use tempfile::TempDir;
 
+    use super::planning::filter_files;
     use super::*;
 
     fn test_database_for_root(root: &Path) -> Database {

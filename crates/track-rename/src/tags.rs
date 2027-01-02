@@ -982,7 +982,7 @@ mod test_read_tags {
     use super::*;
 
     /// Return the path to a fixture file in the given fixture directory.
-    fn fixture_path(directory: &str, file_name: &str) -> std::path::PathBuf {
+    fn fixture_path(directory: &str, file_name: &str) -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/files")
             .join(directory)

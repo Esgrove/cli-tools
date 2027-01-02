@@ -312,6 +312,10 @@ impl IpcAccess {
 /// Connect to a listener once, so it sees its shutdown flag.
 ///
 /// Does nothing where a listener looks at the flag by itself.
+#[cfg_attr(
+    not(windows),
+    expect(clippy::missing_const_for_fn, reason = "the Windows body calls a non-const function")
+)]
 pub fn wake_listener(path: &Path) {
     #[cfg(windows)]
     drop(open_pipe(path, 0));
