@@ -55,7 +55,7 @@ Arguments:
   <SHELL>  Shell to generate completion for [possible values: bash, elvish, fish, powershell, zsh]
 
 Options:
-  -I, --install  Install the completion script to the appropriate location
+  -I, --install  Install completion file to shell completion directory
   -v, --verbose  Enable verbose logging (shortcut for --log debug)
   -h, --help     Print help
 ```
