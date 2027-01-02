@@ -729,7 +729,7 @@ and the tools stop queuing their changes, both without a message.
   and its subdirectories are.
   Fix: leave out the mount points and every node above one.
 
-- [ ] **9.3** `filefind-common: count an inner volume once in the root totals` (P3, traced)
+- [x] **9.3** `filefind-common: count an inner volume once in the root totals` (P3, traced)
 
   `list_root_volumes` (`rollup.rs`, lines 252 to 345) adds up the recursive totals of every mount,
   so a volume inside another one counts twice.

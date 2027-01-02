@@ -5,6 +5,7 @@ use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 
 use super::{FastHashMap, MemoryIndex};
+use crate::types::IndexedVolume;
 use crate::web_query::{
     DirectoryListQuery, DirectoryListing, DirectoryNode, DirectoryRollup, DirectoryRollupStats, WebSortDirection,
     WebSortField, build_breadcrumbs, compute_share_bps, normalize_directory_key, parent_directory_of,
@@ -260,25 +261,35 @@ impl MemoryIndex {
         let mut total_files = 0u64;
         let mut total_directories = 0u64;
 
+        let volumes: Vec<IndexedVolume> = self
+            .get_all_volumes()
+            .into_iter()
+            .filter(|volume| volume.id.is_some() && (query.volume_id.is_none() || query.volume_id == volume.id))
+            .collect();
+        let mount_keys: Vec<String> = volumes
+            .iter()
+            .map(|volume| normalize_directory_key(&volume.mount_point))
+            .collect();
         let mut seen_mount_keys: HashSet<String> = HashSet::new();
-        for volume in self.get_all_volumes() {
+        for volume in volumes {
             let Some(vid) = volume.id else {
                 continue;
             };
-            if query.volume_id.is_some() && query.volume_id != Some(vid) {
-                continue;
-            }
             let key = normalize_directory_key(&volume.mount_point);
-            seen_mount_keys.insert(key.clone());
+            // The totals of a mount point cover everything below it, so only the outermost ones are added up.
+            let is_outermost = !mount_keys.iter().any(|mount_key| is_key_below(&key, mount_key));
+            let counts_in_totals = seen_mount_keys.insert(key.clone()) && is_outermost;
             let stats = rollup.directories.get(&key);
             let vol_bytes = stats.map_or(0, |item| item.recursive_bytes);
             let vol_direct = stats.map_or(0, |item| item.direct_bytes);
             let vol_files = stats.map_or(0, |item| item.file_count);
             let vol_dirs = stats.map_or(0, |item| item.directory_count);
 
-            total_bytes = total_bytes.saturating_add(vol_bytes);
-            total_files = total_files.saturating_add(vol_files);
-            total_directories = total_directories.saturating_add(vol_dirs);
+            if counts_in_totals {
+                total_bytes = total_bytes.saturating_add(vol_bytes);
+                total_files = total_files.saturating_add(vol_files);
+                total_directories = total_directories.saturating_add(vol_dirs);
+            }
 
             let label = match volume.label.as_deref().filter(|value| !value.trim().is_empty()) {
                 Some(volume_label) => format!("{} ({volume_label})", volume.mount_point),
@@ -693,6 +704,73 @@ fn sort_directory_nodes(nodes: &mut [DirectoryNode], sort_by: WebSortField, sort
             WebSortDirection::Desc => ordering.reverse(),
         }
     });
+}
+
+#[cfg(test)]
+mod test_root_volume_totals {
+    use super::*;
+    use crate::types::{FileEntry, IndexedVolume, VolumeType};
+
+    /// An index with one volume per mount point, each with a directory that holds one file of the given size.
+    fn index_of_volumes(volumes: &[(&str, u64)]) -> MemoryIndex {
+        let mut index = MemoryIndex::new();
+        for (&(mount_point, size), volume_id) in volumes.iter().zip(1..) {
+            let mut volume = IndexedVolume::new(format!("VOL{volume_id}"), mount_point.to_string(), VolumeType::Ntfs);
+            volume.id = Some(volume_id);
+            index.upsert_volume(volume);
+            let directory = format!(r"{}\data{volume_id}", mount_point.trim_end_matches('\\'));
+            let mut file = FileEntry::new(volume_id, "file.bin".into(), format!(r"{directory}\file.bin"), false);
+            file.size = size;
+            index.upsert_files(&[
+                FileEntry::new(volume_id, format!("data{volume_id}"), directory, true),
+                file,
+            ]);
+        }
+        index
+    }
+
+    fn root_listing(index: &MemoryIndex, volume_id: Option<i64>) -> DirectoryListing {
+        index.list_directory(&DirectoryListQuery {
+            volume_id,
+            ..DirectoryListQuery::default()
+        })
+    }
+
+    #[test]
+    fn a_volume_inside_another_one_counts_once() {
+        let index = index_of_volumes(&[(r"E:\", 100), (r"E:\Photos", 30), (r"F:\", 7)]);
+
+        let listing = root_listing(&index, None);
+
+        assert_eq!(listing.total_children, 3);
+        assert_eq!(
+            (listing.total_bytes, listing.total_files, listing.total_directories),
+            (137, 3, 3)
+        );
+        let inner = listing
+            .children
+            .iter()
+            .find(|child| child.full_path == r"E:\Photos")
+            .unwrap();
+        assert_eq!((inner.size, inner.file_count), (30, 1));
+
+        let inner_only = root_listing(&index, Some(2));
+        assert_eq!((inner_only.total_bytes, inner_only.total_files), (30, 1));
+    }
+
+    #[test]
+    fn two_volumes_at_one_mount_point_count_once() {
+        let index = index_of_volumes(&[(r"E:\", 100), (r"E:\", 30)]);
+        let listing = root_listing(&index, None);
+        assert_eq!((listing.total_bytes, listing.total_files), (130, 2));
+    }
+
+    #[test]
+    fn a_sibling_that_shares_the_name_prefix_is_not_inside() {
+        let index = index_of_volumes(&[(r"E:\Photos", 100), (r"E:\Photos2", 30)]);
+        let listing = root_listing(&index, None);
+        assert_eq!((listing.total_bytes, listing.total_files), (130, 2));
+    }
 }
 
 #[cfg(test)]
