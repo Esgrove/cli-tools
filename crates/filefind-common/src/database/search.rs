@@ -45,7 +45,7 @@ impl CompiledNeedle {
         let bytes = if case_sensitive {
             pattern.as_bytes().to_vec()
         } else {
-            pattern.to_lowercase().into_bytes()
+            lowercase_for_search(pattern).into_bytes()
         };
         let first_byte = bytes
             .first()
@@ -106,7 +106,7 @@ impl CompiledNeedle {
             let lowered: Vec<u8> = text.bytes().map(|byte| byte.to_ascii_lowercase()).collect();
             self.matches_bytes(&lowered)
         } else {
-            self.matches_bytes(text.to_lowercase().as_bytes())
+            self.matches_bytes(lowercase_for_search(text).as_bytes())
         }
     }
 }
@@ -213,7 +213,7 @@ impl Database {
                 let lowered: Vec<u8> = name.bytes().map(|byte| byte.to_ascii_lowercase()).collect();
                 needles.iter().all(|needle| needle.matches_bytes(&lowered))
             } else {
-                let lowered = name.to_lowercase();
+                let lowered = lowercase_for_search(name);
                 let bytes = lowered.as_bytes();
                 needles.iter().all(|needle| needle.matches_bytes(bytes))
             }
@@ -241,7 +241,7 @@ impl Database {
         if limit == 0 {
             return Ok(Vec::new());
         }
-        let target_lower = (!case_sensitive).then(|| name.to_lowercase());
+        let target_lower = (!case_sensitive).then(|| lowercase_for_search(name));
         self.scan_path_ordered_matches(limit, |entry_name, _| {
             if case_sensitive {
                 entry_name == name
@@ -250,7 +250,7 @@ impl Database {
             } else {
                 target_lower
                     .as_deref()
-                    .is_some_and(|lower| entry_name.to_lowercase() == lower)
+                    .is_some_and(|lower| lowercase_for_search(entry_name) == lower)
             }
         })
     }
@@ -281,13 +281,13 @@ impl Database {
         if limit == 0 {
             return Ok(Vec::new());
         }
-        let lowered_pattern = (!case_sensitive).then(|| pattern.to_lowercase());
+        let lowered_pattern = (!case_sensitive).then(|| lowercase_for_search(pattern));
         let target_pattern = lowered_pattern.as_deref().unwrap_or(pattern);
         self.scan_name_matches(limit, |name| {
             if case_sensitive {
                 glob_matches(name, target_pattern)
             } else {
-                glob_matches(&name.to_lowercase(), target_pattern)
+                glob_matches(&lowercase_for_search(name), target_pattern)
             }
         })
     }
@@ -321,13 +321,13 @@ impl Database {
         let normalized: Vec<String> = if case_sensitive {
             patterns.to_vec()
         } else {
-            patterns.iter().map(|pattern| pattern.to_lowercase()).collect()
+            patterns.iter().map(|pattern| lowercase_for_search(pattern)).collect()
         };
         self.scan_name_matches(limit, |name| {
             if case_sensitive {
                 normalized.iter().all(|pattern| glob_matches(name, pattern))
             } else {
-                let lowered = name.to_lowercase();
+                let lowered = lowercase_for_search(name);
                 normalized.iter().all(|pattern| glob_matches(&lowered, pattern))
             }
         })
@@ -451,6 +451,21 @@ pub fn compile_regex(pattern: &str, case_sensitive: bool) -> Result<Regex> {
         .case_insensitive(!case_sensitive)
         .build()
         .with_context(|| format!("Invalid regex pattern: {pattern}"))
+}
+
+/// Return `text` in the lowercase form that searches compare.
+///
+/// Lowercasing gives a capital sigma its final form only at the end of a word,
+/// so a name and the part of it that a pattern holds can end up with different ones.
+/// The final form is replaced by the plain one, which makes the three spellings equal.
+#[must_use]
+pub fn lowercase_for_search(text: &str) -> String {
+    let lowered = text.to_lowercase();
+    if lowered.contains('ς') {
+        lowered.replace('ς', "σ")
+    } else {
+        lowered
+    }
 }
 
 /// Match `text` against a `*` and `?` glob `pattern` with literal brackets and zero heap allocations.

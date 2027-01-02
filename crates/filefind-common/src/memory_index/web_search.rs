@@ -9,7 +9,7 @@ use rayon::prelude::*;
 
 use super::rollup::extension_slice;
 use super::{CompactEntry, MemoryIndex};
-use crate::database::search::{CompiledNeedle, compile_regex, glob_matches};
+use crate::database::search::{CompiledNeedle, compile_regex, glob_matches, lowercase_for_search};
 use crate::web_query::{
     EntryKindFilter, FileCategory, MAX_WEB_PAGE_SIZE, SearchMode, WebSearchFilter, WebSearchPage, WebSortDirection,
     WebSortField, classify_extension, expand_dot_patterns,
@@ -135,7 +135,7 @@ impl CompiledTerm {
                     let prepared = if case_sensitive {
                         pattern.to_string()
                     } else {
-                        pattern.to_lowercase()
+                        lowercase_for_search(pattern)
                     };
                     Ok(Self::Glob(prepared))
                 } else {
@@ -147,7 +147,7 @@ impl CompiledTerm {
                 let prepared = if case_sensitive {
                     pattern.to_string()
                 } else {
-                    pattern.to_lowercase()
+                    lowercase_for_search(pattern)
                 };
                 Ok(Self::Glob(prepared))
             }
@@ -156,7 +156,7 @@ impl CompiledTerm {
                 let prepared = if case_sensitive {
                     pattern.to_string()
                 } else {
-                    pattern.to_lowercase()
+                    lowercase_for_search(pattern)
                 };
                 Ok(Self::ExactName(prepared))
             }
@@ -226,7 +226,7 @@ impl MemoryIndex {
         let normalized_extensions: HashSet<String> = filter
             .extensions
             .iter()
-            .map(|ext| ext.trim().trim_start_matches('.').to_lowercase())
+            .map(|ext| lowercase_for_search(ext.trim().trim_start_matches('.')))
             .filter(|ext| !ext.is_empty())
             .collect();
 
@@ -466,7 +466,7 @@ fn tokenize_query(query: &str) -> Vec<String> {
 
 /// Normalize a path prefix for case-insensitive component boundary checks.
 fn normalize_prefix_for_match(prefix: &str) -> String {
-    let lower = prefix.to_lowercase();
+    let lower = lowercase_for_search(prefix);
     if lower == "/" {
         return lower;
     }

@@ -9,7 +9,7 @@ use anyhow::Result;
 use rayon::prelude::*;
 
 use crate::database::duplicates::{DuplicateMatch, DuplicateOptions, file_stem};
-use crate::database::search::{CompiledNeedle, compile_regex, glob_matches};
+use crate::database::search::{CompiledNeedle, compile_regex, glob_matches, lowercase_for_search};
 #[cfg(feature = "ipc")]
 use crate::ipc::{DuplicateGroup, DuplicatesQuery, SearchQuery};
 #[cfg(feature = "ipc")]
@@ -116,7 +116,7 @@ impl MemoryIndex {
         if limit == 0 {
             return Vec::new();
         }
-        let lower_target = (!case_sensitive).then(|| name.to_lowercase());
+        let lower_target = (!case_sensitive).then(|| lowercase_for_search(name));
         let matching_slots = self.filter_slots_parallel(|entry| {
             if case_sensitive {
                 self.name_str(entry) == name
@@ -139,7 +139,7 @@ impl MemoryIndex {
         if limit == 0 {
             return Vec::new();
         }
-        let lower_pattern = (!case_sensitive).then(|| pattern.to_lowercase());
+        let lower_pattern = (!case_sensitive).then(|| lowercase_for_search(pattern));
         let matching_slots = self.filter_slots_parallel(|entry| {
             if case_sensitive {
                 glob_matches(self.name_str(entry), pattern)
@@ -172,7 +172,7 @@ impl MemoryIndex {
         let compiled_patterns: Vec<String> = if case_sensitive {
             patterns.to_vec()
         } else {
-            patterns.iter().map(|pattern| pattern.to_lowercase()).collect()
+            patterns.iter().map(|pattern| lowercase_for_search(pattern)).collect()
         };
         let matching_slots = self.filter_slots_parallel(|entry| {
             let candidate = if case_sensitive {
@@ -460,7 +460,7 @@ impl MemoryIndex {
                     let prepared = if query.case_sensitive {
                         pattern.clone()
                     } else {
-                        pattern.to_lowercase()
+                        lowercase_for_search(pattern)
                     };
                     AutoPattern::Glob(prepared)
                 } else {
@@ -528,7 +528,11 @@ impl MemoryIndex {
         let compiled: Vec<String> = if query.case_sensitive {
             query.patterns.clone()
         } else {
-            query.patterns.iter().map(|pattern| pattern.to_lowercase()).collect()
+            query
+                .patterns
+                .iter()
+                .map(|pattern| lowercase_for_search(pattern))
+                .collect()
         };
         let matching_slots = self.filter_slots_parallel(|entry| {
             let candidate = if query.case_sensitive {
@@ -566,7 +570,11 @@ impl MemoryIndex {
         let targets: Vec<String> = if query.case_sensitive {
             query.patterns.clone()
         } else {
-            query.patterns.iter().map(|pattern| pattern.to_lowercase()).collect()
+            query
+                .patterns
+                .iter()
+                .map(|pattern| lowercase_for_search(pattern))
+                .collect()
         };
         let matching_slots = self.filter_slots_parallel(|entry| {
             let candidate = if query.case_sensitive {

@@ -736,7 +736,7 @@ and the tools stop queuing their changes, both without a message.
   Task 3.2 removes the common way to get such rows. Test the totals with `E:\` and `E:\Photos` anyway.
   Fix: take the total from the outermost mounts.
 
-- [ ] **9.4** `filefind-common: find a name that ends in a capital sigma` (P3, traced)
+- [x] **9.4** `filefind-common: find a name that ends in a capital sigma` (P3, traced)
 
   `ΟΔΟΣ.txt` is lowercased as a whole to `οδοσ.txt`, while the needle `ΟΔΟΣ` becomes `οδος` with a final sigma,
   so a name or glob search misses the file, in the memory index and in `database/search.rs` alike.

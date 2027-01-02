@@ -14,6 +14,7 @@ use anyhow::Result;
 use cli_tools_common::system_time_to_unix_seconds;
 
 use crate::database::schema::{StoredFile, unix_to_system_time};
+use crate::database::search::lowercase_for_search;
 use crate::database::{
     Database, DatabaseStats, DirectoryMoveOutcome, SimultaneousFileMove, SimultaneousMoveCounts, SnapshotVisitor,
     VolumeStats,
@@ -968,7 +969,7 @@ fn push_arena(arena: &mut String, text: &str) -> ArenaRange {
     }
 }
 
-/// Append the lowercased form of `text` to `arena` and return its [`ArenaRange`].
+/// Append the lowercase form of `text` that searches compare to `arena` and return its [`ArenaRange`].
 ///
 /// ASCII text is copied and lowercased in place, a whole vector of bytes at a time.
 #[inline]
@@ -980,7 +981,7 @@ fn push_arena_lowercase(arena: &mut String, text: &str) -> ArenaRange {
             appended.make_ascii_lowercase();
         }
     } else {
-        arena.push_str(&text.to_lowercase());
+        arena.push_str(&lowercase_for_search(text));
     }
     ArenaRange {
         offset,
@@ -1336,6 +1337,58 @@ mod test_memory_index_parity {
         assert_ne!(
             crate::web_query::normalize_directory_key(r"/data/dir\"),
             crate::web_query::normalize_directory_key("/data/dir")
+        );
+    }
+
+    #[test]
+    fn names_with_a_sigma_are_found_in_every_spelling_by_both_backends() {
+        let mut database = Database::open_in_memory().unwrap();
+        let volume_id = database
+            .upsert_volume(&IndexedVolume::new("VOL".into(), "/".into(), VolumeType::Local))
+            .unwrap();
+        let entries: Vec<FileEntry> = ["ΟΔΟΣ.txt", "ΟΔΟΣ 1.txt", "οδος.mp3", "other.txt"]
+            .iter()
+            .map(|name| FileEntry::new(volume_id, (*name).to_string(), format!("/data/{name}"), false))
+            .collect();
+        database.insert_files_batch(&entries).unwrap();
+        let memory = MemoryIndex::load_from_database(&database).unwrap();
+        let names = |files: Vec<FileEntry>| -> Vec<String> { files.into_iter().map(|file| file.name).collect() };
+
+        for pattern in ["ΟΔΟΣ", "οδος", "οδοσ"] {
+            let found = names(memory.search_by_name(pattern, 10));
+            assert_eq!(found, ["ΟΔΟΣ 1.txt", "ΟΔΟΣ.txt", "οδος.mp3"], "{pattern}");
+            assert_eq!(names(database.search_by_name(pattern, 10).unwrap()), found, "{pattern}");
+            let patterns = [pattern.to_string(), "txt".to_string()];
+            let found = names(memory.search_by_names_all(&patterns, 10));
+            assert_eq!(found, ["ΟΔΟΣ 1.txt", "ΟΔΟΣ.txt"], "{pattern}");
+            assert_eq!(names(database.search_by_names_all(&patterns, 10).unwrap()), found);
+            let found = names(memory.search_by_path(pattern, 10));
+            assert_eq!(found.len(), 3, "{pattern}");
+            assert_eq!(names(database.search_by_path(pattern, 10).unwrap()), found);
+            let page = memory
+                .search_filtered(&crate::web_query::WebSearchFilter {
+                    query: pattern.to_string(),
+                    ..Default::default()
+                })
+                .unwrap();
+            assert_eq!(page.total_matches, 3, "{pattern}");
+        }
+        for pattern in ["οδος*", "ΟΔΟΣ*", "οδοσ*"] {
+            let found = names(memory.search_by_glob(pattern, 10));
+            assert_eq!(found, ["ΟΔΟΣ 1.txt", "ΟΔΟΣ.txt", "οδος.mp3"], "{pattern}");
+            assert_eq!(names(database.search_by_glob(pattern, 10).unwrap()), found);
+            let patterns = [pattern.to_string()];
+            assert_eq!(names(memory.search_by_globs_all(&patterns, 10)), found);
+            assert_eq!(names(database.search_by_globs_all(&patterns, 10).unwrap()), found);
+        }
+        for name in ["οδος.txt", "ΟΔΟΣ.TXT", "οδοσ.txt"] {
+            assert_eq!(names(memory.search_by_exact_name(name, 10)), ["ΟΔΟΣ.txt"], "{name}");
+            assert_eq!(names(database.search_by_exact_name(name, 10).unwrap()), ["ΟΔΟΣ.txt"]);
+        }
+        assert_eq!(
+            names(memory.search_by_name_with_case("οδος", true, 10)),
+            ["οδος.mp3"],
+            "a search with letter case keeps the two sigmas apart"
         );
     }
 

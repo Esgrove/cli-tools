@@ -8,6 +8,7 @@ use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
+use crate::database::search::lowercase_for_search;
 use crate::types::FileEntry;
 
 /// Default maximum number of results returned by one web search page.
@@ -585,7 +586,7 @@ pub fn extract_extension_lower(file_name: &str) -> String {
     file_name
         .get(dot_index + 1..)
         .filter(|ext| !ext.is_empty())
-        .map_or_default(str::to_lowercase)
+        .map_or_default(lowercase_for_search)
 }
 
 /// Classify a lowercase file extension (without leading `.`) into a [`FileCategory`].
