@@ -914,7 +914,7 @@ Its `<img>` requests to `/api/search` are served too, each a scan of the index.
   Fix: a query in `ActiveLockStore` for live locks below a path, used for directories.
   This changes `db`, so run the tests of every crate that uses the locks.
 
-- [ ] **11.6** `filefind-web: focus the confirm button of a dialog` (P3, traced, not tried in a browser)
+- [x] **11.6** `filefind-web: focus the confirm button of a dialog` (P3, traced, not tried in a browser)
 
   `openModal` (`web/src/modal.ts`, lines 108 to 167) focuses only a text input.
   The trash dialog has none, so the focus stays on the row button behind it,

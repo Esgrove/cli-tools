@@ -104,7 +104,14 @@ interface ModalSpec<TResult> {
   cancelValue: TResult;
 }
 
-/** Generic promise-based modal driver operating on `#action-modal-backdrop`. */
+/** Whether a dialog is open. All dialogs share one set of elements. */
+let isModalOpen = false;
+
+/**
+ * Generic promise-based modal driver operating on `#action-modal-backdrop`.
+ *
+ * Resolves to the cancel value at once while another dialog is open.
+ */
 function openModal<TResult>(spec: ModalSpec<TResult>): Promise<TResult> {
   const backdrop = document.getElementById("action-modal-backdrop");
   const form = document.getElementById("action-modal-form") as HTMLFormElement | null;
@@ -114,10 +121,11 @@ function openModal<TResult>(spec: ModalSpec<TResult>): Promise<TResult> {
   const cancelButton = document.getElementById("modal-cancel");
   const closeButton = document.getElementById("modal-close");
 
-  if (!backdrop || !form || !titleElement || !bodyElement || !confirmButton) {
+  if (isModalOpen || !backdrop || !form || !titleElement || !bodyElement || !confirmButton) {
     return Promise.resolve(spec.cancelValue);
   }
 
+  isModalOpen = true;
   titleElement.textContent = spec.title;
   bodyElement.innerHTML = spec.bodyHtml;
   confirmButton.textContent = spec.confirmLabel;
@@ -125,12 +133,14 @@ function openModal<TResult>(spec: ModalSpec<TResult>): Promise<TResult> {
   backdrop.classList.remove("hidden");
 
   const firstInput = bodyElement.querySelector<HTMLInputElement>("input[type='text']");
-  firstInput?.focus();
+  (firstInput ?? confirmButton).focus();
 
   return new Promise<TResult>((resolve) => {
     const cleanup = (result: TResult): void => {
+      isModalOpen = false;
       backdrop.classList.add("hidden");
       form.removeEventListener("submit", handleSubmit);
+      form.removeEventListener("keydown", handleRepeatedEnter);
       cancelButton?.removeEventListener("click", handleCancel);
       closeButton?.removeEventListener("click", handleCancel);
       backdrop.removeEventListener("click", handleBackdropClick);
@@ -147,6 +157,13 @@ function openModal<TResult>(spec: ModalSpec<TResult>): Promise<TResult> {
       cleanup(result);
     };
 
+    // The key that opened the dialog may still be held when the confirm button gets the focus.
+    const handleRepeatedEnter = (event: KeyboardEvent): void => {
+      if (event.key === "Enter" && event.repeat) {
+        event.preventDefault();
+      }
+    };
+
     const handleCancel = (): void => cleanup(spec.cancelValue);
     const handleBackdropClick = (event: MouseEvent): void => {
       if (event.target === backdrop) {
@@ -160,6 +177,7 @@ function openModal<TResult>(spec: ModalSpec<TResult>): Promise<TResult> {
     };
 
     form.addEventListener("submit", handleSubmit);
+    form.addEventListener("keydown", handleRepeatedEnter);
     cancelButton?.addEventListener("click", handleCancel);
     closeButton?.addEventListener("click", handleCancel);
     backdrop.addEventListener("click", handleBackdropClick);
