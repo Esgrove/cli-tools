@@ -2,12 +2,12 @@
 
 use std::borrow::Cow;
 use std::cmp::Reverse;
-use std::collections::BinaryHeap;
+use std::collections::{BinaryHeap, HashSet};
 
 use cli_tools_common::normalize_stem_cow;
 use rayon::prelude::*;
 
-use super::rollup::{display_name_for_path, extension_slice};
+use super::rollup::{display_name_for_path, extension_slice, is_key_below};
 use super::{CompactEntry, FastHashMap, FastHashState, MemoryIndex};
 use crate::database::duplicates::file_stem;
 use crate::types::FileEntry;
@@ -15,7 +15,7 @@ use crate::web_query::{
     ANALYTICS_TOP_DIRECTORIES, ANALYTICS_TOP_DUPLICATES, ANALYTICS_TOP_EXTENSIONS, ANALYTICS_TOP_FILES,
     CategoryBreakdown, DirectoryRollup, DirectoryRollupStats, DirectorySummary, DuplicateGroupSummary,
     DuplicateSummary, ExtensionBreakdown, FileCategory, HistogramBucket, IndexAnalytics, classify_extension,
-    compute_share_bps, parent_directory_of,
+    compute_share_bps, normalize_directory_key,
 };
 
 /// Seconds in one day, used for file age bucketing.
@@ -286,7 +286,7 @@ impl<'a> AnalyticsAccumulator<'a> {
             .filter_map(|(_, slot)| index.entries.get(slot).map(|entry| index.materialize_entry(entry)))
             .collect();
 
-        let largest_directories = build_largest_directories(rollup, self.total_size);
+        let largest_directories = build_largest_directories(index, rollup, self.total_size);
         let duplicate_summary = build_duplicate_summary(index, merge_normalized_stems(self.stems));
 
         IndexAnalytics {
@@ -434,12 +434,24 @@ fn build_histogram(specs: &[(&str, &str)], counts: &[u64], bytes: &[u64]) -> Vec
         .collect()
 }
 
-/// Extract the top [`ANALYTICS_TOP_DIRECTORIES`] non-root directories by recursive byte size.
-fn build_largest_directories(rollup: &DirectoryRollup, total_size: u64) -> Vec<DirectorySummary> {
+/// Extract the top [`ANALYTICS_TOP_DIRECTORIES`] directories below a volume by recursive byte size.
+///
+/// The mount points and the directories above them hold whole volumes, so they are left out.
+fn build_largest_directories(index: &MemoryIndex, rollup: &DirectoryRollup, total_size: u64) -> Vec<DirectorySummary> {
+    let mount_keys: HashSet<String> = index
+        .volumes
+        .values()
+        .map(|volume| normalize_directory_key(&volume.mount_point))
+        .collect();
     let mut candidates: Vec<&DirectoryRollupStats> = rollup
         .directories
-        .values()
-        .filter(|stats| stats.recursive_bytes > 0 && parent_directory_of(&stats.display_path).is_some())
+        .iter()
+        .filter(|(key, stats)| {
+            stats.recursive_bytes > 0
+                && !mount_keys.contains(key.as_str())
+                && mount_keys.iter().any(|mount_key| is_key_below(key, mount_key))
+        })
+        .map(|(_, stats)| stats)
         .collect();
 
     let compare = |left: &&DirectoryRollupStats, right: &&DirectoryRollupStats| {
@@ -720,6 +732,73 @@ mod test_memory_index_analytics {
         assert_eq!(analytics.duplicate_summary.group_count, 1);
         assert_eq!(analytics.duplicate_summary.top_groups[0].stem, "main");
         assert_eq!(analytics.duplicate_summary.reclaimable_bytes, 10_000);
+    }
+
+    /// An index of one volume at `mount_point` with the directories and files of `entries`, given as path and size.
+    fn index_of_volume(mount_point: &str, entries: &[(&str, u64)]) -> MemoryIndex {
+        let mut index = MemoryIndex::new();
+        let mut volume = IndexedVolume::new("VOL".into(), mount_point.to_string(), VolumeType::Local);
+        volume.id = Some(1);
+        index.upsert_volume(volume);
+        let entries: Vec<FileEntry> = entries
+            .iter()
+            .map(|&(path, size)| {
+                let name = path.rsplit(['\\', '/']).next().unwrap();
+                make_entry(1, path, name, size, size == 0, 0)
+            })
+            .collect();
+        index.upsert_files(&entries);
+        index
+    }
+
+    fn largest_directory_paths(index: &MemoryIndex) -> Vec<String> {
+        index
+            .compute_analytics(None, 0)
+            .largest_directories
+            .into_iter()
+            .map(|directory| directory.full_path)
+            .collect()
+    }
+
+    #[test]
+    fn largest_directories_are_below_the_mount_point_of_a_directory_volume() {
+        let index = index_of_volume(
+            r"D:\Projects\MyApp",
+            &[
+                (r"D:\Projects\MyApp\src", 0),
+                (r"D:\Projects\MyApp\src\main.rs", 300),
+                (r"D:\Projects\MyApp\docs", 0),
+                (r"D:\Projects\MyApp\docs\guide.md", 200),
+                (r"D:\Projects\MyApp\README.md", 100),
+            ],
+        );
+        assert_eq!(
+            largest_directory_paths(&index),
+            [r"D:\Projects\MyApp\src", r"D:\Projects\MyApp\docs"]
+        );
+
+        let index = index_of_volume(
+            "/home/me/work",
+            &[("/home/me/work/src", 0), ("/home/me/work/src/main.rs", 300)],
+        );
+        assert_eq!(largest_directory_paths(&index), ["/home/me/work/src"]);
+
+        let index = index_of_volume("/", &[("/data", 0), ("/data/clip.mkv", 300)]);
+        assert_eq!(largest_directory_paths(&index), ["/data"]);
+    }
+
+    #[test]
+    fn a_directory_that_holds_another_volume_stays_among_the_largest() {
+        let mut index = index_of_volume("E:", &[(r"E:\Media", 0), (r"E:\Media\film.mkv", 300)]);
+        let mut inner = IndexedVolume::new("INNER".into(), r"E:\Media\Linked".into(), VolumeType::Local);
+        inner.id = Some(2);
+        index.upsert_volume(inner);
+        index.upsert_files(&[
+            make_entry(2, r"E:\Media\Linked\Shows", "Shows", 0, true, 0),
+            make_entry(2, r"E:\Media\Linked\Shows\one.mkv", "one.mkv", 100, false, 0),
+        ]);
+
+        assert_eq!(largest_directory_paths(&index), [r"E:\Media", r"E:\Media\Linked\Shows"]);
     }
 
     #[test]

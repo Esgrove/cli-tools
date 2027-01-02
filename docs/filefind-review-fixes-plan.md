@@ -721,7 +721,7 @@ and the tools stop queuing their changes, both without a message.
   Test: `a.ÄÖ` and `b.äö` give one extension row, and a filter for either spelling returns both files.
   Fix: use the extension of the lowercased name in both places, and lowercase the request the same way.
 
-- [ ] **9.2** `filefind-common: list only directories below a volume as largest` (P3, traced)
+- [x] **9.2** `filefind-common: list only directories below a volume as largest` (P3, traced)
 
   `build_largest_directories` (`analytics.rs`, lines 445 to 450) keeps the mount point of a directory volume
   and the ancestors that the rollup creates above it (`rollup.rs`, lines 438 to 464), each with the whole volume.

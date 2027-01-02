@@ -358,6 +358,13 @@ pub(super) fn extension_slice(file_name: &str) -> &str {
     file_name.get(dot_index + 1..).unwrap_or("")
 }
 
+/// Return whether the normalized directory `key` is strictly below the normalized `ancestor_key`.
+pub(super) fn is_key_below(key: &str, ancestor_key: &str) -> bool {
+    key.strip_prefix(ancestor_key.trim_end_matches(['\\', '/']))
+        .and_then(|rest| rest.strip_prefix(['\\', '/']))
+        .is_some_and(|rest| !rest.is_empty())
+}
+
 /// Extract a concise display name from a directory path.
 pub(super) fn display_name_for_path(path: &str) -> String {
     if crate::scope::is_unix_path_key(path) {
