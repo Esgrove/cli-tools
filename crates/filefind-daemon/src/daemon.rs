@@ -879,7 +879,9 @@ impl Daemon {
     ///
     /// A watcher that already does so stays alive, so the events queued during a scan are kept,
     /// and registers the paths that have become available.
+    /// The events that a replaced watcher held are lost, so the new one asks for a scan.
     fn arrange_file_watcher(&mut self, paths: Vec<PathBuf>) -> Result<()> {
+        let is_replacement = self.file_watcher.is_some();
         if let Some(ref watcher) = self.file_watcher {
             if watcher.watches_exactly(&paths) {
                 watcher.ensure_watches();
@@ -893,7 +895,11 @@ impl Daemon {
         if paths.is_empty() {
             return Ok(());
         }
-        self.start_file_watcher(paths)
+        self.start_file_watcher(paths)?;
+        if is_replacement && let Some(watcher) = &self.file_watcher {
+            watcher.request_rescan();
+        }
+        Ok(())
     }
 
     /// Start the USN journal monitor of a drive, and return whether it follows the drive now.
@@ -6784,6 +6790,28 @@ mod test_returned_roots {
         let paths = daemon.get_non_ntfs_paths();
         daemon.arrange_file_watcher(paths).unwrap();
         assert_eq!(daemon.take_returned_roots(), Vec::<String>::new());
+        daemon.stop();
+    }
+
+    #[tokio::test]
+    async fn replaced_watcher_leaves_its_events_to_a_scan() {
+        let tree = TempTree::new();
+        let first = tree.path().join("first");
+        let second = tree.path().join("second");
+        fs::create_dir(&first).unwrap();
+        fs::create_dir(&second).unwrap();
+        let mut daemon = watching_daemon(&[&first]);
+        let (sender, receiver) = mpsc::channel(1);
+        sender
+            .try_send(FileChangeEvent::Created(first.join("new.txt")))
+            .unwrap();
+        daemon.watcher_receiver = Some(receiver);
+
+        daemon.arrange_file_watcher(vec![first.clone()]).unwrap();
+        assert!(!daemon.scan_conditions(false, Instant::now()).watcher_requests_scan);
+
+        daemon.arrange_file_watcher(vec![first, second]).unwrap();
+        assert!(daemon.scan_conditions(false, Instant::now()).watcher_requests_scan);
         daemon.stop();
     }
 

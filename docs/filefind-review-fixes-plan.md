@@ -418,7 +418,7 @@ The handler then removes the entry of `b` that it has just written, and the inde
 when a USN monitor could not start, and drops the receiver of the old one without draining it.
 The events that were buffered during the startup scan are lost, and no scan follows.
 
-- [ ] **4.4** `filefind-daemon: scan again when a replaced watcher held events`
+- [x] **4.4** `filefind-daemon: scan again when a replaced watcher held events`
 
   Test: a watcher with buffered events is replaced, and the daemon requests a scan of the watched roots.
   Fix: request the scan on the new watcher whenever the old one is replaced after the startup scan.
