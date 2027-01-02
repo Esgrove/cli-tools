@@ -13,12 +13,14 @@ Local HTTP/SSE dashboard library embedded in `filefindd` and hosted standalone b
   scope-aware index persistence in embedded, IPC, and offline modes, and revision-keyed analytics cache.
 - `src/state.rs` - Shared `AppState`, router-wide bound `TrustedAuthority` (`Host` and `Origin`) checks,
   CSPRNG CSRF token validation, `CsrfGuard` and `MutationGuard` `FromRequestParts` extractors,
+  the `Sec-Fetch-Site` check that refuses API requests from pages of other sites,
   shutdown watch channel, and UNC path mapping.
 - `src/charts.rs` - Server-rendered inline SVG chart builders backed by `cli-tools-web`.
 - `src/actions.rs` - OS file reveal, gated trash, and gated verified moves with `ActiveLockStore`,
   exact path verification, and durable index synchronization.
 - `src/routes.rs` - `#[axum::debug_handler]` HTTP JSON, HTML, and asset routes,
-  JSON `404` and `405` fallbacks, `x-request-id` propagation, and scoped `TimeoutLayer` and `TraceLayer` middleware.
+  JSON `404` and `405` fallbacks, `x-request-id` propagation,
+  response headers that forbid framing, and scoped `TimeoutLayer` and `TraceLayer` middleware.
 - `src/routes/dto.rs` - Request/response DTOs, query-parameter structs, Askama shell template,
   and search filter conversion helpers.
 - `src/routes/daemon.rs` - Daemon status, control action handlers,

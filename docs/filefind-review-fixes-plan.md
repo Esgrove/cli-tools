@@ -530,8 +530,8 @@ The scan reports success with no entries and there is no fallback to a walk.
   The documentation of `READ_USN_JOURNAL_DATA` does not say what happens between records,
   so the unprivileged read `FSCTL_READ_UNPRIVILEGED_USN_JOURNAL` was tried on the system drive of Windows 11.
   It accepted all of 300 record starts.
-  Of the 4566 positions between records in 40 000 bytes of the journal it refused 4558
-  with `ERROR_INVALID_PARAMETER`, and accepted only the unused ends of 4096 byte pages.
+  Of the 4566 positions between records in 40 000 bytes of the journal it refused 4558 with `ERROR_INVALID_PARAMETER`,
+  and accepted only the unused ends of 4096 byte pages.
   The same check is assumed for `FSCTL_READ_USN_JOURNAL`, which needs administrator rights and was not tried.
   A bookmark of a deleted journal therefore fails its first read unless it is also a valid position of the new one,
   which about one in ten multiples of eight is.
@@ -879,7 +879,7 @@ checks `Origin` only when the header is there.
 A page of another site can show the dashboard in a frame and have the user click "Trash", "Prune", or "Pause".
 Its `<img>` requests to `/api/search` are served too, each a scan of the index.
 
-- [ ] **11.1** `filefind-web: forbid framing and cross-site requests`
+- [x] **11.1** `filefind-web: forbid framing and cross-site requests`
 
   Tests in `tests/route_tests.rs`:
 

@@ -18,6 +18,8 @@ use crate::source::WebDataSource;
 
 /// HTTP header name carrying the per-process CSRF token on `POST` requests.
 pub const CSRF_HEADER_NAME: &str = "x-filefind-token";
+/// HTTP header name with the relation between the page that makes a request and this server, set by browsers.
+const FETCH_SITE_HEADER_NAME: &str = "sec-fetch-site";
 /// Default polling interval for Server-Sent Events status updates.
 pub const DEFAULT_SSE_POLL_INTERVAL: Duration = Duration::from_secs(2);
 
@@ -305,6 +307,23 @@ impl FromRequestParts<AppState> for MutationGuard {
         state.require_mutations_enabled()?;
         Ok(Self)
     }
+}
+
+/// Refuse a request that the browser marks as made by a page of another site.
+///
+/// An image or script tag of another site sends no `Origin` header, while `Sec-Fetch-Site` tells where it comes from.
+/// Programs other than browsers send no such header and are served.
+///
+/// # Errors
+/// Returns `403 Forbidden` for a request from another site.
+pub fn validate_fetch_site(headers: &HeaderMap) -> Result<(), ApiError> {
+    if headers
+        .get(FETCH_SITE_HEADER_NAME)
+        .is_some_and(|value| value.as_bytes() == b"cross-site")
+    {
+        return Err(ApiError::Forbidden("Rejected cross-site request".to_string()));
+    }
+    Ok(())
 }
 
 /// Append `host` to `hosts` when not already present.

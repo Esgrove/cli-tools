@@ -289,3 +289,56 @@ async fn responses_include_generated_or_echoed_request_id() {
     assert_eq!(replacement.len(), 32);
     assert!(replacement.chars().all(|ch| ch.is_ascii_hexdigit()));
 }
+
+#[tokio::test]
+async fn every_response_forbids_framing() {
+    let app = TestApp::new();
+    let untrusted_host = Request::builder()
+        .uri("/")
+        .header(header::HOST, "evil.example")
+        .body(Body::empty())
+        .expect("request builds");
+
+    for response in [
+        app.get("/").await,
+        app.get("/assets/app.js").await,
+        app.get("/api/overview").await,
+        app.get("/api/does-not-exist").await,
+        app.post("/api/files/trash").await,
+        app.send(untrusted_host).await,
+    ] {
+        assert_eq!(response.header("x-frame-options"), Some("DENY"), "{}", response.status);
+        assert_eq!(
+            response.header("content-security-policy"),
+            Some("frame-ancestors 'none'"),
+            "{}",
+            response.status
+        );
+    }
+}
+
+#[tokio::test]
+async fn cross_site_requests_reach_only_the_shell_page() {
+    let app = TestApp::new();
+    let get = async |uri: &str, fetch_site: Option<&str>| {
+        let mut request = Request::builder().uri(uri).header(header::HOST, DEFAULT_TEST_HOST);
+        if let Some(fetch_site) = fetch_site {
+            request = request.header("sec-fetch-site", fetch_site);
+        }
+        app.send(request.body(Body::empty()).expect("request builds"))
+            .await
+            .status
+    };
+
+    for uri in ["/api/search?q=notes", "/api/overview", "/api/daemon/events"] {
+        assert_eq!(get(uri, Some("cross-site")).await, StatusCode::FORBIDDEN, "{uri}");
+    }
+    for fetch_site in [Some("same-origin"), Some("none"), None] {
+        assert_eq!(
+            get("/api/search?q=notes", fetch_site).await,
+            StatusCode::OK,
+            "{fetch_site:?}"
+        );
+    }
+    assert_eq!(get("/", Some("cross-site")).await, StatusCode::OK);
+}

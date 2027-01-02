@@ -38,7 +38,7 @@ use self::dto::{
 use crate::actions::{FileActionReport, move_indexed_paths, reveal_indexed_path, trash_indexed_paths};
 use crate::charts::{render_category_donut_svg, render_histogram_svg, render_top_extensions_svg};
 use crate::errors::{ApiError, JsonBody, QueryParams};
-use crate::state::{AppState, CsrfGuard, MutationGuard};
+use crate::state::{AppState, CsrfGuard, MutationGuard, validate_fetch_site};
 
 /// Header name used to correlate requests across logs and responses.
 pub static REQUEST_ID_HEADER: HeaderName = HeaderName::from_static("x-request-id");
@@ -54,6 +54,8 @@ const APP_CSS: &str = include_str!("../assets/app.css");
 const APP_JS: &str = include_str!("../assets/app.js");
 /// Cache policy of the embedded assets, so a browser always revalidates and picks up a new build.
 const ASSET_CACHE_CONTROL: &str = "no-cache";
+/// Path prefix of the routes that read the index or act on it, which pages of other sites may not request.
+const API_PATH_PREFIX: &str = "/api/";
 /// `LocalStorage` key used by the shared theme toggle in the filefind web UI.
 const THEME_STORAGE_KEY: &str = "filefind-web-theme";
 
@@ -63,7 +65,7 @@ const THEME_STORAGE_KEY: &str = "filefind-web-theme";
 /// while long-lived SSE (`/api/daemon/events`) and potentially slow file mutations
 /// (`/api/files/trash`, `/api/files/move`) bypass the short timeout.
 /// Outer middleware provides debug request tracing, `x-request-id` correlation,
-/// bound-authority enforcement, and JSON `404`/`405` fallbacks.
+/// bound-authority and cross-site request enforcement, headers that forbid framing, and JSON `404`/`405` fallbacks.
 pub fn build_router(state: AppState) -> Router {
     let timed_routes = Router::new()
         .route("/", get(index_handler))
@@ -108,6 +110,7 @@ pub fn build_router(state: AppState) -> Router {
                 .layer(middleware::from_fn(request_id_middleware))
                 .layer(middleware::from_fn_with_state(state.clone(), enforce_trusted_authority)),
         )
+        .layer(middleware::map_response(forbid_framing))
         .with_state(state)
 }
 
@@ -119,10 +122,27 @@ async fn request_id_middleware(mut request: Request, next: Next) -> Response {
     response
 }
 
-/// Reject any request whose `Host` (or URI authority) or `Origin` does not match the bound server authority.
+/// Forbid every page to show a response in a frame, where its buttons could be clicked unseen.
+async fn forbid_framing(mut response: Response) -> Response {
+    let headers = response.headers_mut();
+    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static("frame-ancestors 'none'"),
+    );
+    response
+}
+
+/// Reject any request whose `Host` (or URI authority) or `Origin` does not match the bound server authority,
+/// and any API request that a page of another site makes.
 async fn enforce_trusted_authority(State(state): State<AppState>, request: Request, next: Next) -> Response {
     let uri_authority = request.uri().authority().map(axum::http::uri::Authority::as_str);
     if let Err(error_response) = state.validate_request_authority(request.headers(), uri_authority) {
+        return error_response.into_response();
+    }
+    if request.uri().path().starts_with(API_PATH_PREFIX)
+        && let Err(error_response) = validate_fetch_site(request.headers())
+    {
         return error_response.into_response();
     }
     next.run(request).await
