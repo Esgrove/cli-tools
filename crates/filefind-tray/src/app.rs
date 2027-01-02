@@ -623,8 +623,7 @@ fn resolve_sibling_executable(current_exe: Option<&Path>, base_name: &str) -> Pa
 /// The process has no console and no window, so nothing else would ever stop it.
 fn open_web_ui() -> Result<Option<Child>> {
     let user_config = UserConfig::load();
-    let host = user_config.web.host.trim();
-    let host = if host.is_empty() { "127.0.0.1" } else { host };
+    let host = user_config.web.host.as_str();
     let port = user_config.web.port;
     let url = format_host_port_url(host, port);
     let expected_database_id = database_identity(&user_config.database_path());

@@ -17,7 +17,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use filefind_common::web_health::format_socket_target;
+use filefind_common::web_health::{format_socket_target, normalize_host};
 use filefind_common::{PathMapping, WebConfig};
 use tokio::net::TcpListener;
 use tokio::signal;
@@ -318,27 +318,20 @@ async fn bind_listener(options: &WebServerOptions) -> Result<TcpListener> {
 
 /// Validate that `host` is a loopback address unless `allow_non_loopback` is explicitly set.
 fn validate_bind_host(host: &str, allow_non_loopback: bool) -> Result<String> {
-    let trimmed = host.trim();
-    if trimmed.is_empty() {
+    let host = normalize_host(host);
+    if host.eq_ignore_ascii_case("localhost") {
         return Ok("127.0.0.1".to_string());
     }
-    if trimmed.eq_ignore_ascii_case("localhost") {
-        return Ok("127.0.0.1".to_string());
-    }
-    let ip_candidate = trimmed
-        .strip_prefix('[')
-        .and_then(|rest| rest.strip_suffix(']'))
-        .unwrap_or(trimmed);
-    if let Ok(ip) = ip_candidate.parse::<IpAddr>() {
+    if let Ok(ip) = host.parse::<IpAddr>() {
         if !ip.is_loopback() && !allow_non_loopback {
-            bail!("Refusing to bind filefind-web to non-loopback address {ip_candidate}; use 127.0.0.1 or ::1");
+            bail!("Refusing to bind filefind-web to non-loopback address {host}; use 127.0.0.1 or ::1");
         }
-        return Ok(ip_candidate.to_string());
+        return Ok(host.to_string());
     }
     if !allow_non_loopback {
-        bail!("Refusing to bind filefind-web to non-loopback host {trimmed}; use 127.0.0.1 or localhost");
+        bail!("Refusing to bind filefind-web to non-loopback host {host}; use 127.0.0.1 or localhost");
     }
-    Ok(trimmed.to_string())
+    Ok(host.to_string())
 }
 
 /// Format a [`SocketAddr`] as an `http://` URL.

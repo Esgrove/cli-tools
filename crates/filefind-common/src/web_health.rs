@@ -12,6 +12,8 @@ use serde::{Deserialize, Serialize};
 
 /// Service marker returned by `GET /api/health` to distinguish `filefind-web` from unrelated listeners.
 pub const WEB_SERVICE_NAME: &str = "filefind-web";
+/// Host of the dashboard when the configured one is empty.
+const DEFAULT_HOST: &str = "127.0.0.1";
 /// Timeout used when probing whether a `filefind-web` server is already listening.
 const HEALTH_PROBE_TIMEOUT: Duration = Duration::from_millis(300);
 /// Maximum number of bytes read from a health probe HTTP response.
@@ -80,8 +82,7 @@ pub fn probe_existing_server(host: &str, port: u16) -> ServerProbe {
     if port == 0 {
         return ServerProbe::NotRunning;
     }
-    let connect_host = host.trim().trim_start_matches('[').trim_end_matches(']');
-    let Ok(addrs) = (connect_host, port).to_socket_addrs() else {
+    let Ok(addrs) = (normalize_host(host), port).to_socket_addrs() else {
         return ServerProbe::NotRunning;
     };
 
@@ -177,20 +178,26 @@ pub fn check_existing_server(host: &str, port: u16) -> bool {
     matches!(probe_existing_server(host, port), ServerProbe::FilefindWeb(_))
 }
 
+/// The host a server binds and a probe connects to for a configured `host`.
+///
+/// Surrounding spaces and the brackets of an IPv6 literal are dropped, and an empty host is the loopback address.
+#[must_use]
+pub fn normalize_host(host: &str) -> &str {
+    let host = host.trim().trim_start_matches('[').trim_end_matches(']').trim();
+    if host.is_empty() { DEFAULT_HOST } else { host }
+}
+
 /// Format the clickable HTTP URL for a host/port pair.
 #[must_use]
 pub fn format_host_port_url(host: &str, port: u16) -> String {
-    if host.contains(':') && !host.starts_with('[') {
-        format!("http://[{host}]:{port}")
-    } else {
-        format!("http://{host}:{port}")
-    }
+    format!("http://{}", format_socket_target(host, port))
 }
 
 /// Format `host:port` for a socket address or an HTTP `Host` header, with brackets around an IPv6 literal.
 #[must_use]
 pub fn format_socket_target(host: &str, port: u16) -> String {
-    if host.contains(':') && !host.starts_with('[') {
+    let host = normalize_host(host);
+    if host.contains(':') {
         format!("[{host}]:{port}")
     } else {
         format!("{host}:{port}")
@@ -335,6 +342,25 @@ mod test_web_health {
         // A closed port and the ephemeral port 0 have no server.
         assert_eq!(probe_existing_server("127.0.0.1", valid_port), ServerProbe::NotRunning);
         assert_eq!(probe_existing_server("127.0.0.1", 0), ServerProbe::NotRunning);
+    }
+
+    #[test]
+    fn empty_and_padded_hosts_reach_the_loopback_address() {
+        for host in ["", "  ", " 127.0.0.1 ", "[127.0.0.1]"] {
+            let (port, thread) = serve_once(
+                r#"{"service":"filefind-web","status":"ok","source":"embedded_daemon","generation":1,"allow_mutations":true,"database_id":null}"#,
+            );
+            let probe = probe_existing_server(host, port);
+            if probe == ServerProbe::NotRunning {
+                // The server thread waits for one client.
+                drop(TcpStream::connect(("127.0.0.1", port)));
+            }
+            thread.join().unwrap();
+            assert!(matches!(probe, ServerProbe::FilefindWeb(_)), "{host:?}: {probe:?}");
+            assert_eq!(format_socket_target(host, 7878), "127.0.0.1:7878", "{host:?}");
+            assert_eq!(format_host_port_url(host, 7878), "http://127.0.0.1:7878", "{host:?}");
+        }
+        assert_eq!(format_socket_target(" ::1 ", 7878), "[::1]:7878");
     }
 
     #[test]

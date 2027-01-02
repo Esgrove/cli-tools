@@ -909,7 +909,7 @@ Its `<img>` requests to `/api/search` are served too, each a scan of the index.
   Test: with a source whose status call blocks, the health route still answers.
   Fix: answer from the state the server already holds.
 
-- [ ] **11.4** `filefind-common: probe the host that the server binds` (P3, traced)
+- [x] **11.4** `filefind-common: probe the host that the server binds` (P3, traced)
 
   `probe_existing_server` (`web_health.rs`, lines 79 to 101) uses the configured host as written,
   while the server maps an empty host to "127.0.0.1", so `host = ""` never finds the running dashboard.
