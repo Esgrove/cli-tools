@@ -407,8 +407,8 @@ pub fn scan_ntfs_volume_filtered(
     path_filters: &[String],
 ) -> Result<usize> {
     let start = Instant::now();
-    let output = scan_ntfs_volume_sync(drive_letter, path_filters)?;
     let scope = IndexScope::new(path_filters.to_vec(), Vec::new(), Vec::new());
+    let output = scan_ntfs_volume_sync(drive_letter, path_filters, &scope)?;
     apply_mft_scan_output(
         database,
         output,
@@ -717,17 +717,17 @@ async fn scan_local_directories(drive_letter: char, paths: Vec<String>, scope: A
 
     // Try MFT scan first
     let mft_paths = paths.clone();
-    let mft_result = tokio::task::spawn_blocking(move || scan_ntfs_volume_sync(drive_letter, &mft_paths))
+    let mft_scope = Arc::clone(&scope);
+    let mft_result = tokio::task::spawn_blocking(move || scan_ntfs_volume_sync(drive_letter, &mft_paths, &mft_scope))
         .await
         .map_err(|error| anyhow::anyhow!("MFT scan task failed: {error}"))
         .and_then(|result| result);
     match mft_result {
         Ok(output) => {
-            let volume_mount = output.volume_info.mount_point.clone();
             vec![ScanResult::Success {
                 label,
                 volume_info: output.volume_info,
-                entries: filter_included_entries(output.entries, &scope, Some(&volume_mount)),
+                entries: output.entries,
                 elapsed: start.elapsed(),
                 current_usn: output.current_usn,
             }]
@@ -778,7 +778,7 @@ async fn try_mft_with_fallback(
     clean_scan: bool,
 ) -> Result<usize> {
     let start = Instant::now();
-    match scan_ntfs_volume_sync(drive_letter, path_filters) {
+    match scan_ntfs_volume_sync(drive_letter, path_filters, scope) {
         Ok(output) => {
             let coverage = if path_filters.is_empty() {
                 ScanCoverage::VolumeComplete
@@ -1158,7 +1158,8 @@ fn spawn_scan_tasks(
 async fn scan_drive_root(drive_letter: char, scope: Arc<IndexScope>) -> ScanResult {
     let walk_path = filefind_common::normalize_drive_root(Path::new(&format!("{drive_letter}:")));
     let start = Instant::now();
-    let mft_result = tokio::task::spawn_blocking(move || scan_ntfs_volume_sync(drive_letter, &[]))
+    let mft_scope = Arc::clone(&scope);
+    let mft_result = tokio::task::spawn_blocking(move || scan_ntfs_volume_sync(drive_letter, &[], &mft_scope))
         .await
         .map_err(|error| anyhow::anyhow!("MFT scan task failed: {error}"))
         .and_then(|result| result);
@@ -1559,14 +1560,18 @@ fn prune_non_ntfs_volumes(database: &Database, volume_ids_to_prune: &[i64], max_
 }
 
 /// Synchronous NTFS volume scan that returns volume info, entries, and current USN.
-fn scan_ntfs_volume_sync(drive_letter: char, path_filters: &[String]) -> Result<NtfsScanOutput> {
+///
+/// Only entries that `scope` includes are returned, and no file outside it is read.
+fn scan_ntfs_volume_sync(drive_letter: char, path_filters: &[String], scope: &IndexScope) -> Result<NtfsScanOutput> {
     let scanner = MftScanner::new(drive_letter)?;
     let volume_info = scanner.get_volume_info()?;
     let current_usn = UsnMonitor::new(drive_letter, 0)
         .ok()
         .and_then(|monitor| monitor.query_journal().ok())
         .map(|info| info.next_usn);
-    let entries = scanner.scan_filtered(path_filters)?;
+    let entries = scanner.scan_filtered(path_filters, |path| {
+        scope.is_included(path, Some(&volume_info.mount_point))
+    })?;
 
     Ok(NtfsScanOutput {
         volume_info,

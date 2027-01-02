@@ -199,7 +199,7 @@ impl MftScanner {
     #[expect(dead_code, reason = "public API for full volume scanning")]
     #[cfg(windows)]
     pub fn scan(&self) -> Result<Vec<FileEntry>> {
-        self.scan_filtered(&[])
+        self.scan_filtered(&[], |_| true)
     }
 
     /// Scan the MFT (non-Windows stub).
@@ -222,11 +222,12 @@ impl MftScanner {
     ///
     /// # Arguments
     /// * `path_filters` - List of path prefixes to filter by (e.g., `["C:\\Users", "C:\\Projects"]`)
+    /// * `is_included` - Whether the index takes a path, asked before the file is read
     ///
     /// # Errors
     /// Returns an error if the MFT cannot be read.
     #[cfg(windows)]
-    pub fn scan_filtered(&self, path_filters: &[String]) -> Result<Vec<FileEntry>> {
+    pub fn scan_filtered(&self, path_filters: &[String], is_included: impl Fn(&str) -> bool) -> Result<Vec<FileEntry>> {
         if path_filters.is_empty() {
             debug!("{}: Scanning full drive", self.drive_letter);
         } else {
@@ -250,7 +251,7 @@ impl MftScanner {
         debug!("Read {} MFT entries", mft_entries.len());
 
         // Resolve full paths, dropping ignored and filtered out entries before reading sizes and times
-        let file_entries = self.resolve_entries(&mft_entries, path_filters, Self::read_file_metadata)?;
+        let file_entries = self.resolve_entries(&mft_entries, path_filters, is_included, Self::read_file_metadata)?;
         debug!("Resolved {} file entries with paths", file_entries.len());
 
         if path_filters.is_empty() {
@@ -267,7 +268,11 @@ impl MftScanner {
     /// Always returns an error on non-Windows platforms.
     #[expect(clippy::unused_self, reason = "signature mirrors the Windows implementation")]
     #[cfg(not(windows))]
-    pub fn scan_filtered(&self, _path_filters: &[String]) -> Result<Vec<FileEntry>> {
+    pub fn scan_filtered(
+        &self,
+        _path_filters: &[String],
+        _is_included: impl Fn(&str) -> bool,
+    ) -> Result<Vec<FileEntry>> {
         bail!("MFT scanning is only supported on Windows");
     }
 
@@ -352,7 +357,7 @@ impl MftScanner {
     /// Resolve full paths for all MFT entries and build the file entries to index.
     ///
     /// Entries under an ignored path such as the recycle bin are dropped,
-    /// and so are entries outside `path_filters` when it is not empty.
+    /// and so are entries outside `path_filters` when it is not empty, and those that `is_included` rejects.
     /// Filters are normalized to lowercase backslash prefixes matched on a path component boundary.
     /// `read_metadata` is only called for the files that are kept,
     /// from several threads at once once every path is resolved, since those reads dominate a scan.
@@ -361,6 +366,7 @@ impl MftScanner {
         &self,
         mft_entries: &[MftEntry],
         path_filters: &[String],
+        is_included: impl Fn(&str) -> bool,
         read_metadata: impl Fn(&str) -> FileMetadata + Sync,
     ) -> Result<Vec<FileEntry>> {
         let normalized_filters = normalize_path_filters(path_filters);
@@ -403,6 +409,10 @@ impl MftScanner {
                 {
                     continue;
                 }
+            }
+
+            if !is_included(&full_path) {
+                continue;
             }
 
             let file_entry = FileEntry {
@@ -2104,6 +2114,8 @@ mod tests {
 mod test_resolve_entries {
     use std::sync::Mutex;
 
+    use filefind_common::IndexScope;
+
     use super::tests::{make_entry, make_test_scanner};
     use super::*;
 
@@ -2117,13 +2129,18 @@ mod test_resolve_entries {
         let lowercase_filters: Vec<String> = filters.iter().map(|filter| filter.to_lowercase()).collect();
         let size_requests = Mutex::new(Vec::new());
         let resolved = scanner
-            .resolve_entries(entries, &lowercase_filters, |path| {
-                size_requests.lock().unwrap().push(path.to_string());
-                FileMetadata {
-                    size: 7,
-                    ..FileMetadata::default()
-                }
-            })
+            .resolve_entries(
+                entries,
+                &lowercase_filters,
+                |_| true,
+                |path| {
+                    size_requests.lock().unwrap().push(path.to_string());
+                    FileMetadata {
+                        size: 7,
+                        ..FileMetadata::default()
+                    }
+                },
+            )
             .unwrap();
         (resolved, size_requests.into_inner().unwrap())
     }
@@ -2198,6 +2215,34 @@ mod test_resolve_entries {
     }
 
     #[test]
+    fn excluded_files_are_dropped_without_a_read() {
+        let entries = vec![
+            make_entry(30, 5, "Media", true),
+            make_entry(31, 30, "Cache", true),
+            make_entry(32, 31, "nested", true),
+            make_entry(100, 32, "thumbnail.jpg", false),
+            make_entry(200, 30, "movie.mkv", false),
+        ];
+        let scope = IndexScope::new(vec!["C:\\Media".into()], vec!["C:\\Media\\Cache".into()], Vec::new());
+        let reads = Mutex::new(Vec::new());
+
+        let resolved = make_test_scanner('C')
+            .resolve_entries(
+                &entries,
+                &[],
+                |path| scope.is_included(path, Some("C:")),
+                |path| {
+                    reads.lock().unwrap().push(path.to_string());
+                    FileMetadata::default()
+                },
+            )
+            .unwrap();
+
+        assert_eq!(paths(&resolved), ["C:\\Media", "C:\\Media\\movie.mkv"]);
+        assert_eq!(reads.into_inner().unwrap(), ["C:\\Media\\movie.mkv"]);
+    }
+
+    #[test]
     fn empty_names_are_skipped() {
         let entries = vec![make_entry(30, 5, "", true), make_entry(100, 30, "file.txt", false)];
         let (resolved, _) = resolve_recording_sizes('C', &entries, &[]);
@@ -2223,11 +2268,16 @@ mod test_resolve_entries {
         }
         let scanner = make_test_scanner('D');
         let resolved = scanner
-            .resolve_entries(&entries, &[], |path| FileMetadata {
-                size: path.len() as u64,
-                created_time: time(path, 1),
-                modified_time: time(path, 2),
-            })
+            .resolve_entries(
+                &entries,
+                &[],
+                |_| true,
+                |path| FileMetadata {
+                    size: path.len() as u64,
+                    created_time: time(path, 1),
+                    modified_time: time(path, 2),
+                },
+            )
             .unwrap();
         assert_eq!(resolved.len(), 501);
         assert_eq!((resolved[0].size, resolved[0].modified_time), (0, None));
@@ -2514,7 +2564,7 @@ mod test_real_mft_fixtures {
         let entries = parse_fixture(name);
         let lowercase_filters: Vec<String> = filters.iter().map(|filter| filter.to_lowercase()).collect();
         make_test_scanner(drive_letter)
-            .resolve_entries(&entries, &lowercase_filters, |_| FileMetadata::default())
+            .resolve_entries(&entries, &lowercase_filters, |_| true, |_| FileMetadata::default())
             .unwrap()
             .into_iter()
             .map(|entry| entry.full_path)
@@ -2534,7 +2584,7 @@ mod test_real_mft_fixtures {
     fn paths_by_reference(name: &str, drive_letter: char) -> std::collections::HashMap<u64, String> {
         let entries = parse_fixture(name);
         make_test_scanner(drive_letter)
-            .resolve_entries(&entries, &[], |_| FileMetadata::default())
+            .resolve_entries(&entries, &[], |_| true, |_| FileMetadata::default())
             .unwrap()
             .into_iter()
             .map(|entry| (entry.mft_reference.unwrap(), entry.full_path))
@@ -2814,7 +2864,7 @@ mod test_path_filter_boundaries {
         let filters = vec!["c:\\users".to_string()];
 
         let resolved = scanner
-            .resolve_entries(&entries, &filters, |_| FileMetadata::default())
+            .resolve_entries(&entries, &filters, |_| true, |_| FileMetadata::default())
             .unwrap();
         let paths: Vec<&str> = resolved.iter().map(|entry| entry.full_path.as_str()).collect();
 
@@ -2832,7 +2882,7 @@ mod test_path_filter_boundaries {
         for raw_filter in ["C:/Users", "C:/Users/", "C:\\Users\\"] {
             let filters = vec![raw_filter.to_string()];
             let resolved = scanner
-                .resolve_entries(&entries, &filters, |_| FileMetadata::default())
+                .resolve_entries(&entries, &filters, |_| true, |_| FileMetadata::default())
                 .unwrap();
             let paths: Vec<&str> = resolved.iter().map(|entry| entry.full_path.as_str()).collect();
             assert_eq!(

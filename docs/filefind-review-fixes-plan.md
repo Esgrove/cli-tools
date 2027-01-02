@@ -508,7 +508,7 @@ The scan reports success with no entries and there is no fallback to a walk.
   and writes nothing to the index.
   Fix: check for a running daemon as `reset` does, and send it the rescan request.
 
-- [ ] **5.6** `filefind-daemon: apply the exclude rules before the size reads` (P3, traced)
+- [x] **5.6** `filefind-daemon: apply the exclude rules before the size reads` (P3, traced)
 
   `resolve_entries` (`mft.rs`, lines 417 to 463) reads a size for every file,
   and `filter_included_entries` drops the excluded ones afterwards, although the doc comment (line 242)
