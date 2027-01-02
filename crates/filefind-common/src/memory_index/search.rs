@@ -12,6 +12,8 @@ use crate::database::duplicates::{DuplicateMatch, DuplicateOptions, file_stem};
 use crate::database::search::{CompiledNeedle, compile_regex, glob_matches};
 #[cfg(feature = "ipc")]
 use crate::ipc::{DuplicateGroup, DuplicatesQuery, SearchQuery};
+#[cfg(feature = "ipc")]
+use crate::resolve_unc_to_mapped_path;
 use crate::types::FileEntry;
 #[cfg(feature = "ipc")]
 use crate::web_query::SearchMode;
@@ -323,7 +325,10 @@ impl MemoryIndex {
                 } else {
                     files
                         .into_iter()
-                        .filter(|entry| path_matches_drives(&entry.full_path, &query.drives))
+                        .filter(|entry| {
+                            let mapped = resolve_unc_to_mapped_path(&entry.full_path, &query.path_mappings);
+                            path_matches_drives(mapped.as_deref().unwrap_or(&entry.full_path), &query.drives)
+                        })
                         .collect()
                 };
                 (filtered.len() > 1).then_some(DuplicateGroup { stem, files: filtered })

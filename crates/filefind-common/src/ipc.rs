@@ -5,6 +5,7 @@
 //!
 //! Messages use postcard binary serialization framed with a 4-byte big-endian length prefix.
 
+use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
@@ -89,6 +90,8 @@ pub struct DuplicatesQuery {
     pub limit: Option<usize>,
     /// The key duplicate files share and the smallest file size considered.
     pub options: DuplicateOptions,
+    /// Mapped drives by the prefix of their share, so a drive in `drives` also selects the files of its share.
+    pub path_mappings: HashMap<String, String>,
 }
 
 /// One group of duplicate files sharing the same duplicate key.
@@ -664,6 +667,7 @@ mod tests {
                     match_mode: DuplicateMatch::Size,
                     min_size: 1024,
                 },
+                path_mappings: HashMap::from([(r"\\server\share".to_string(), "X:".to_string())]),
             }),
             DaemonCommand::GetIndexStats,
             DaemonCommand::GetVolumes,

@@ -586,6 +586,7 @@ mod test_duplicate_options {
             drives,
             limit,
             options: DuplicateOptions::default(),
+            path_mappings: HashMap::new(),
         };
 
         let all = memory_index.execute_duplicates(&query(Vec::new(), None));
@@ -597,6 +598,32 @@ mod test_duplicate_options {
         assert!(all.iter().all(|group| group.files.len() == 2));
         assert_eq!(limited.len(), 1);
         assert_eq!(other_drive, Vec::new());
+    }
+
+    #[cfg(feature = "ipc")]
+    #[test]
+    fn ipc_queries_find_the_files_of_a_mapped_share_by_their_drive() {
+        use crate::ipc::DuplicatesQuery;
+
+        let database = Database::open_in_memory().unwrap();
+        let volume = IndexedVolume::new("NAS".into(), r"\\NAS\Share".into(), VolumeType::Network);
+        let volume_id = database.upsert_volume(&volume).unwrap();
+        for name in ["a.mkv", "a.mp4"] {
+            let path = format!(r"\\NAS\Share\{name}");
+            database
+                .insert_file(&FileEntry::new(volume_id, name.into(), path, false))
+                .unwrap();
+        }
+        let memory_index = MemoryIndex::load_from_database(&database).unwrap();
+        let query = |drive: &str| DuplicatesQuery {
+            drives: vec![drive.to_string()],
+            limit: None,
+            options: DuplicateOptions::default(),
+            path_mappings: HashMap::from([(r"\\nas\share".to_string(), "X:".to_string())]),
+        };
+
+        assert_eq!(memory_index.execute_duplicates(&query("X")).len(), 1);
+        assert_eq!(memory_index.execute_duplicates(&query("C")), Vec::new());
     }
 
     #[test]

@@ -16,6 +16,7 @@ use filefind_common::types::FileEntry;
 use filefind_common::{
     CONFIG_PATH_ENV, DATABASE_PATH_ENV, DaemonCommand, DaemonResponse, Database, DatabaseStats, DuplicateOptions,
     DuplicatesQuery, IPC_QUERY_TIMEOUT, IndexedVolume, IpcClient, SearchMode, SearchQuery, VolumeStats, index_queue,
+    resolve_unc_to_mapped_path,
 };
 
 use crate::config::CliConfig;
@@ -37,6 +38,8 @@ pub struct QueryBackend<'a> {
     borrowed_database: Option<&'a Database>,
     /// Lazily opened direct `filefind.redb` handle.
     database: OnceCell<Database>,
+    /// Mapped drives by the prefix of their share, applied to duplicates before the drive filter.
+    path_mappings: HashMap<String, String>,
 }
 
 impl QueryBackend<'static> {
@@ -56,6 +59,7 @@ impl QueryBackend<'static> {
             database_path: cli_config.database_path.clone(),
             borrowed_database: None,
             database: OnceCell::new(),
+            path_mappings: cli_config.path_mappings.clone(),
         }
     }
 
@@ -69,6 +73,7 @@ impl QueryBackend<'static> {
             database_path,
             borrowed_database: None,
             database: OnceCell::new(),
+            path_mappings: HashMap::new(),
         }
     }
 }
@@ -84,6 +89,7 @@ impl<'a> QueryBackend<'a> {
             database_path: PathBuf::new(),
             borrowed_database: Some(database),
             database: OnceCell::new(),
+            path_mappings: HashMap::new(),
         }
     }
 }
@@ -146,6 +152,8 @@ impl QueryBackend<'_> {
 
     /// Find duplicate files grouped by case-insensitive file stem, filtered to `drives` when non-empty.
     ///
+    /// The files of a mapped share have the path on their mapped drive, in the filter and in the result.
+    ///
     /// On IPC hit, the daemon evaluates duplicates in RAM without invoking `on_progress`.
     /// On direct fallback, `on_progress` receives progress updates while scanning `filefind.redb`.
     ///
@@ -165,10 +173,14 @@ impl QueryBackend<'_> {
                 drives: drives.to_vec(),
                 limit: None,
                 options: *options,
+                path_mappings: self.path_mappings.clone(),
             };
             match client.send_command(DaemonCommand::FindDuplicates(query)) {
                 Ok(DaemonResponse::DuplicateGroups(groups)) => {
-                    return Ok(groups.into_iter().map(|group| (group.stem, group.files)).collect());
+                    return Ok(groups
+                        .into_iter()
+                        .map(|group| (group.stem, self.with_mapped_paths(group.files)))
+                        .collect());
                 }
                 Ok(DaemonResponse::Error(message)) => bail!("Daemon duplicates error: {message}"),
                 Ok(_) | Err(_) => {}
@@ -178,14 +190,11 @@ impl QueryBackend<'_> {
         let all_groups = self
             .open_direct_database()?
             .find_duplicates_with_options(options, on_progress)?;
-        if drives.is_empty() {
-            return Ok(all_groups);
-        }
-
         Ok(all_groups
             .into_iter()
             .filter_map(|(stem, files)| {
-                let filtered: Vec<FileEntry> = files
+                let filtered: Vec<FileEntry> = self
+                    .with_mapped_paths(files)
                     .into_iter()
                     .filter(|entry| entry_matches_drives(&entry.full_path, drives))
                     .collect();
@@ -236,6 +245,18 @@ impl QueryBackend<'_> {
     /// Returns an error if the database file does not exist or cannot be opened.
     pub fn database_for_move(&self) -> Result<&Database> {
         self.open_direct_database()
+    }
+
+    /// Replace the path of every file on a mapped share with its path on the mapped drive.
+    fn with_mapped_paths(&self, mut files: Vec<FileEntry>) -> Vec<FileEntry> {
+        if !self.path_mappings.is_empty() {
+            for file in &mut files {
+                if let Some(mapped) = resolve_unc_to_mapped_path(&file.full_path, &self.path_mappings) {
+                    file.full_path = mapped;
+                }
+            }
+        }
+        files
     }
 
     /// Lazily drain pending queued index changes and open `filefind.redb` on first direct access.
@@ -673,5 +694,44 @@ mod test_query_backend_named_pipe {
 
         let results = backend.search(&search_config(&["invoice"])).unwrap();
         assert_eq!(results.len(), 2);
+    }
+}
+
+#[cfg(test)]
+mod test_duplicates_on_a_mapped_share {
+    use filefind_common::types::VolumeType;
+
+    use super::*;
+
+    #[test]
+    fn files_are_found_by_their_mapped_drive_and_have_its_path() {
+        let database = Database::open_in_memory().unwrap();
+        let volume = IndexedVolume::new("NAS".into(), r"\\NAS\Share".into(), VolumeType::Network);
+        let volume_id = database.upsert_volume(&volume).unwrap();
+        for name in ["movie.mkv", "movie.mp4"] {
+            let path = format!(r"\\NAS\Share\{name}");
+            database
+                .insert_file(&FileEntry::new(volume_id, name.into(), path, false))
+                .unwrap();
+        }
+        let mut backend = QueryBackend::from_database_ref(&database);
+        backend.path_mappings = HashMap::from([(r"\\nas\share".to_string(), "X:".to_string())]);
+        let find = |drives: &[&str]| -> Vec<String> {
+            let drives: Vec<String> = drives.iter().map(ToString::to_string).collect();
+            let groups = backend
+                .find_duplicates(&drives, &DuplicateOptions::default(), |_, _| {})
+                .unwrap();
+            let mut paths: Vec<String> = groups
+                .into_iter()
+                .flat_map(|(_, files)| files.into_iter().map(|file| file.full_path))
+                .collect();
+            paths.sort();
+            paths
+        };
+
+        for drives in [&["X"][..], &["x:"], &[]] {
+            assert_eq!(find(drives), [r"X:\movie.mkv", r"X:\movie.mp4"], "{drives:?}");
+        }
+        assert_eq!(find(&["C"]), Vec::<String>::new());
     }
 }

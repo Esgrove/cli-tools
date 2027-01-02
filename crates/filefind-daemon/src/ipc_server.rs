@@ -2367,6 +2367,8 @@ mod test_unix_socket_ownership {
 
 #[cfg(test)]
 mod test_ipc_queries {
+    use std::collections::HashMap;
+
     use filefind_common::{
         DuplicateOptions, DuplicatesQuery, FileEntry, IndexedVolume, IpcClient, SearchMode, SearchQuery, VolumeType,
     };
@@ -2456,6 +2458,7 @@ mod test_ipc_queries {
                 drives: Vec::new(),
                 limit: None,
                 options: DuplicateOptions::default(),
+                path_mappings: HashMap::new(),
             })
             .unwrap();
         assert_eq!(duplicates.len(), 1);

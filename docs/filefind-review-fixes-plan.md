@@ -809,7 +809,7 @@ The rollback cannot be interrupted, and the only copy of the file is on the othe
 
 #### 10.3 Smaller items
 
-- [ ] **10.3** `filefind-cli: filter duplicates by the mapped drive` (P3, traced)
+- [x] **10.3** `filefind-cli: filter duplicates by the mapped drive` (P3, traced)
 
   `entry_matches_drives` (`query.rs`, lines 266 to 280) compares the first letter of the stored path,
   so `duplicates -d X` drops every file of a share that is mapped to "X", while a search maps the path first.
