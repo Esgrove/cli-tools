@@ -8,7 +8,7 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -250,12 +250,23 @@ impl FileWatcher {
         self.register_paths(|path, _| self.dead_watches.contains(path))
     }
 
-    /// Return whether any configured path has never been registered with the OS watcher.
+    /// Register those of `roots` whose watch died and that are accessible again.
+    pub fn revive_watches_of(&self, roots: &[String]) -> usize {
+        let roots: Vec<PathBuf> = roots.iter().map(|root| normalize_drive_root(Path::new(root))).collect();
+        self.register_paths(|path, _| self.dead_watches.contains(path) && roots.iter().any(|root| root == path))
+    }
+
+    /// The watched paths that have never been registered with the OS watcher.
     ///
-    /// A path whose watch was refused or died does not count, so it does not turn on the short scan interval.
+    /// A path whose watch was refused or died does not count, so it is not tried again at the short retry interval.
     #[must_use]
-    pub fn has_unregistered_paths(&self) -> bool {
-        self.registered_path_count() < self.watched_paths.len()
+    pub fn unregistered_paths(&self) -> Vec<PathBuf> {
+        let registered_paths = self.registered_paths.lock().unwrap_or_else(PoisonError::into_inner);
+        self.watched_paths
+            .iter()
+            .filter(|path| !registered_paths.contains(*path))
+            .cloned()
+            .collect()
     }
 
     /// Ask for a scan of the watched paths, since changes may have been missed.
@@ -666,7 +677,11 @@ mod tests {
 
             assert_eq!(watcher.registered_watch_count(), 0);
             assert!(watcher.take_rescan_request());
-            assert!(!watcher.has_unregistered_paths(), "the short scan interval is off");
+            assert_eq!(
+                watcher.unregistered_paths(),
+                Vec::<PathBuf>::new(),
+                "the short interval is off"
+            );
             assert_eq!(
                 watcher.ensure_watches(),
                 0,
@@ -1118,7 +1133,7 @@ mod test_refused_watch {
         assert!(!watcher.register_path(&refused, &mut registered, refuse));
         drop(registered);
 
-        assert!(!watcher.has_unregistered_paths());
+        assert_eq!(watcher.unregistered_paths(), Vec::<PathBuf>::new());
         assert_eq!(watcher.registered_watch_count(), 0);
         assert!(watcher.dead_watches.contains(&refused));
         assert!(!watcher.is_rescan_requested());
@@ -1133,8 +1148,9 @@ mod test_refused_watch {
         let mut registered = watcher.registered_paths.lock().unwrap();
         watcher.register_path(&watcher.watched_paths[0], &mut registered, refuse);
         drop(registered);
-        assert!(
-            watcher.has_unregistered_paths(),
+        assert_ne!(
+            watcher.unregistered_paths(),
+            Vec::<PathBuf>::new(),
             "a missing root keeps the short interval"
         );
     }
@@ -1146,7 +1162,7 @@ mod test_refused_watch {
         let missing = root.join("later");
         let watcher = FileWatcher::new(vec![missing.clone()], Vec::new(), 100, true);
         let (_receiver, _shutdown) = watcher.start().unwrap();
-        assert!(watcher.has_unregistered_paths());
+        assert_ne!(watcher.unregistered_paths(), Vec::<PathBuf>::new());
 
         std::fs::create_dir(&missing).unwrap();
         let mut registered = watcher.registered_paths.lock().unwrap();

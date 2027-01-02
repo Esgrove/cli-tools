@@ -107,6 +107,10 @@ and the root `AGENTS.md` for the general workspace rules.
   Each root logs a "Scanned" line with its scan time when its scan finishes,
   and an "Indexed" line with its write time once its entries are in the index.
 
+- While a configured root is unavailable, the daemon only checks at the retry interval whether it is accessible.
+  A root that is back is scanned alone with `run_scan_of_roots`, and then watched or followed by its journal.
+  A volume that holds other configured roots keeps their entries, its USN bookmark, and its last scan time.
+
 ## File watcher on non-NTFS and network drives
 
 - Falls back to the `notify` crate, which uses `ReadDirectoryChangesW` on Windows.
@@ -119,8 +123,8 @@ and the root `AGENTS.md` for the general workspace rules.
   accepts every watch and ends it at once, so its changes reach the index only through the periodic scan.
   Only its first failure is logged as a warning and requests a scan.
 - A watch that dies, after an error or when its root is gone, requests a scan
-  and is registered again by the next periodic or requested scan, or as soon as an unavailable root is back.
-  A dead watch does not turn on the short retry interval of roots that were never registered.
+  and is registered again by the next periodic or requested scan, or as soon as its root is back.
+  A dead watch does not count as a root that was never registered, which is tried at the short retry interval.
   A watch that the operating system refuses at once counts as dead from the start.
   The state is in `watcher/dead_watches.rs`.
   The `notify` callback never takes a lock that is held during a call into `notify`, since that would deadlock.

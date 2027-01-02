@@ -16,7 +16,7 @@ use cli_tools_common::{PathChange, file_reference, print_cyan, print_green, prin
 use filefind_common::scope::find_most_specific_volume;
 use filefind_common::{
     Config, DaemonStateInfo, Database, FileChangeEvent, FileEntry, IndexScope, IndexUpdater, IndexedVolume,
-    VolumeMount, VolumeType, database_identity, extract_drive_letter_from_str, index_queue,
+    VolumeMount, VolumeType, database_identity, extract_drive_letter_from_str, index_queue, normalize_drive_root,
 };
 use tokio::sync::mpsc;
 use tracing::{debug, error, info, trace, warn};
@@ -27,7 +27,7 @@ use crate::mft::{detect_ntfs_volumes, has_ntfs_volume, read_volume_info};
 use crate::path_cache::{DirectoryCacheKey, DirectoryPathCache};
 use crate::pruner::prune_missing_entries;
 use crate::scan_schedule::{ScanConditions, ScanReason, ScanSchedule};
-use crate::scanner::run_configured_scan;
+use crate::scanner::{is_path_accessible, run_configured_scan, run_scan_of_roots};
 use crate::usn::{UsnChange, UsnMonitor};
 use crate::watcher::FileWatcher;
 
@@ -96,9 +96,6 @@ pub struct Daemon {
 
     /// A failed reconciliation scan or watcher apply must be retried.
     recovery_pending: bool,
-
-    /// Some configured roots were unavailable or not yet registered with the watcher.
-    unavailable_roots_pending: bool,
 
     /// NTFS drives whose USN read or apply failed and must be reconciled before advancing again.
     failed_usn_drives: HashSet<char>,
@@ -240,7 +237,6 @@ impl Daemon {
             web_dashboard_state: WebDashboardState::Disabled,
             is_paused: false,
             recovery_pending: false,
-            unavailable_roots_pending: false,
             failed_usn_drives: HashSet::new(),
             recovered_usns: HashMap::new(),
             absent_drives: BTreeSet::new(),
@@ -353,7 +349,8 @@ impl Daemon {
             match run_configured_scan(&self.config).await {
                 Ok(outcome) => {
                     self.recovery_pending = outcome.has_task_failures();
-                    self.unavailable_roots_pending = !outcome.inaccessible_paths.is_empty();
+                    self.schedule
+                        .set_unavailable_roots(outcome.inaccessible_paths.iter().cloned());
                     if outcome.has_failures() {
                         warn!(
                             "Initial scan partial: {} inaccessible root(s), {} failed task(s); healthy roots stay live",
@@ -474,8 +471,12 @@ impl Daemon {
             }
             // Observe any external database commits (for example CLI queue drains or direct writes) even while paused.
             self.sync_memory_index_if_stale();
-            if !self.is_paused && !self.absent_drives.is_empty() && self.schedule.take_drive_check(Instant::now()) {
+            if self.schedule.take_root_check(Instant::now()) {
                 self.restore_absent_drives(has_ntfs_volume, Self::start_usn_monitor);
+                let returned_roots = self.take_returned_roots();
+                if !returned_roots.is_empty() {
+                    self.scan_returned_roots(&returned_roots).await;
+                }
             }
             let now = Instant::now();
             if let Some(reason) = self.schedule.next_scan(self.scan_conditions(watcher_failed, now), now) {
@@ -575,8 +576,6 @@ impl Daemon {
                     .iter()
                     .any(|&drive| self.schedule.is_drive_due(drive, now)),
             needs_recovery: self.recovery_pending,
-            has_unavailable_roots: self.unavailable_roots_pending
-                || watcher.is_some_and(FileWatcher::has_unregistered_paths),
             is_paused: self.is_paused,
             has_watcher: watcher.is_some(),
             watcher_requests_scan: watcher.is_some_and(FileWatcher::is_rescan_requested),
@@ -587,7 +586,7 @@ impl Daemon {
     async fn run_scheduled_scan(&mut self, reason: ScanReason) {
         self.schedule.record_scan(Instant::now());
         self.ipc_state.state.store(DaemonStateInfo::Scanning);
-        if matches!(reason, ScanReason::UnavailableRoots | ScanReason::Periodic) {
+        if reason == ScanReason::Periodic {
             self.revive_watches();
         }
         if matches!(reason, ScanReason::WatcherRequest | ScanReason::Periodic)
@@ -619,6 +618,75 @@ impl Daemon {
             Ok(())
         };
         self.restart_usn_monitors(has_ntfs_volume, Self::start_usn_monitor);
+        let watcher_result = self.follow_scanned_roots();
+        let outcome = scan_result?;
+        cache_result?;
+        let has_task_failures = outcome.has_task_failures();
+        self.schedule.set_unavailable_roots(outcome.inaccessible_paths);
+        // A drive whose monitor did not start is tried again on its own schedule.
+        self.recovery_pending = has_task_failures;
+        watcher_result.context("File watcher could not start")?;
+        Ok(())
+    }
+
+    /// The roots to scan because they can be accessed or watched again.
+    ///
+    /// A root that exists and has no watch yet counts too, also when its last scan could read it.
+    fn take_returned_roots(&mut self) -> Vec<String> {
+        let mut returned = self
+            .schedule
+            .take_returned_roots(|root| is_path_accessible(Path::new(root)));
+        let unwatched = self
+            .file_watcher
+            .as_ref()
+            .map_or_else(Vec::new, FileWatcher::unregistered_paths);
+        if !unwatched.is_empty() {
+            for path in self.get_non_ntfs_paths() {
+                if unwatched.contains(&normalize_drive_root(&path))
+                    && path.exists()
+                    && let Ok(root) = path.into_os_string().into_string()
+                    && !returned.contains(&root)
+                {
+                    returned.push(root);
+                }
+            }
+        }
+        returned
+    }
+
+    /// Scan only the roots that are back, and follow their changes again.
+    ///
+    /// A root that fails is tried again at the next check.
+    async fn scan_returned_roots(&mut self, roots: &[String]) {
+        info!("Scanning the roots that are back: {}", roots.join(", "));
+        self.ipc_state.state.store(DaemonStateInfo::Scanning);
+        // A watch that died with its root is armed before the scan, so no change falls between the two.
+        if let Some(watcher) = &self.file_watcher {
+            watcher.revive_watches_of(roots);
+        }
+        match run_scan_of_roots(&self.config, roots).await {
+            Ok(outcome) if outcome.has_task_failures() => {
+                self.schedule.add_unavailable_roots(roots.iter().cloned());
+            }
+            Ok(outcome) => self.schedule.add_unavailable_roots(outcome.inaccessible_paths),
+            Err(error) => {
+                warn!("Could not scan the roots that are back, will retry: {error:#}");
+                self.schedule.add_unavailable_roots(roots.iter().cloned());
+            }
+        }
+        if let Err(error) = self.build_path_cache() {
+            warn!("Could not rebuild the directory path cache: {error:#}");
+            self.recovery_pending = true;
+        }
+        if let Err(error) = self.follow_scanned_roots() {
+            warn!("File watcher could not start, will retry: {error:#}");
+            self.recovery_pending = true;
+        }
+        self.ipc_state.state.store(DaemonStateInfo::Running);
+    }
+
+    /// Start the missing monitors and watches after a scan, and publish what the scan stored.
+    fn follow_scanned_roots(&mut self) -> Result<()> {
         // The scan may have indexed a drive that had no volume before.
         let ntfs_drives = detect_ntfs_volumes();
         self.start_missing_usn_monitors(&ntfs_drives, Self::start_usn_monitor);
@@ -630,17 +698,7 @@ impl Daemon {
             }
         }
         self.update_monitored_volumes_count();
-        let outcome = scan_result?;
-        cache_result?;
-        self.unavailable_roots_pending = !outcome.inaccessible_paths.is_empty()
-            || self
-                .file_watcher
-                .as_ref()
-                .is_some_and(FileWatcher::has_unregistered_paths);
-        // A drive whose monitor did not start is tried again on its own schedule.
-        self.recovery_pending = outcome.has_task_failures();
-        watcher_result.context("File watcher could not start")?;
-        Ok(())
+        watcher_result
     }
 
     /// Where the journal of each failed drive ends now.
@@ -724,6 +782,9 @@ impl Daemon {
         is_mounted: impl Fn(char) -> bool,
         start_monitor: impl Fn(&mut Self, char) -> Result<bool>,
     ) {
+        if self.absent_drives.is_empty() {
+            return;
+        }
         let returned: Vec<char> = self
             .absent_drives
             .iter()
@@ -6651,5 +6712,63 @@ mod test_recovery_backoff {
 
         daemon.is_paused = true;
         assert_eq!(next_scan(&daemon, now + Duration::from_secs(60)), None);
+    }
+}
+
+#[cfg(test)]
+mod test_returned_roots {
+    use std::fs;
+
+    use cli_tools_common::test_support::TempTree;
+
+    use super::*;
+
+    /// A daemon that watches `roots` and no NTFS drive.
+    fn watching_daemon(roots: &[&Path]) -> Daemon {
+        let mut config = Config::default();
+        config.daemon.paths = roots.iter().map(|root| root.to_string_lossy().into_owned()).collect();
+        let mut daemon = Daemon::new(config, DaemonOptions::default());
+        daemon
+            .start_file_watcher(roots.iter().map(|root| root.to_path_buf()).collect())
+            .unwrap();
+        daemon
+    }
+
+    #[tokio::test]
+    async fn root_without_a_watch_is_scanned_alone_when_it_is_there() {
+        let tree = TempTree::new();
+        let healthy = tree.path().join("healthy");
+        let missing = tree.path().join("missing");
+        fs::create_dir(&healthy).unwrap();
+        let mut daemon = watching_daemon(&[&healthy, &missing]);
+
+        assert_eq!(daemon.take_returned_roots(), Vec::<String>::new());
+
+        fs::create_dir(&missing).unwrap();
+        let root = missing.to_string_lossy().into_owned();
+        assert_eq!(daemon.take_returned_roots(), std::slice::from_ref(&root));
+
+        daemon.schedule.set_unavailable_roots([root.clone()]);
+        assert_eq!(daemon.take_returned_roots(), [root], "a root is listed once");
+
+        let paths = daemon.get_non_ntfs_paths();
+        daemon.arrange_file_watcher(paths).unwrap();
+        assert_eq!(daemon.take_returned_roots(), Vec::<String>::new());
+        daemon.stop();
+    }
+
+    #[tokio::test]
+    async fn root_that_stays_away_requests_no_scan() {
+        let tree = TempTree::new();
+        let missing = tree.path().join("missing");
+        let mut daemon = watching_daemon(&[&missing]);
+        daemon
+            .schedule
+            .set_unavailable_roots([missing.to_string_lossy().into_owned()]);
+        let now = Instant::now() + Duration::from_secs(120);
+
+        assert_eq!(daemon.take_returned_roots(), Vec::<String>::new());
+        assert_eq!(daemon.schedule.next_scan(daemon.scan_conditions(false, now), now), None);
+        daemon.stop();
     }
 }

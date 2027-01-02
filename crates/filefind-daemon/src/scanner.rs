@@ -245,7 +245,6 @@ pub async fn run_configured_scan(config: &Config) -> Result<ConfiguredScanOutcom
 ///
 /// # Errors
 /// Returns an error if a root is not configured, the database cannot be opened, or no root is accessible.
-#[expect(dead_code, reason = "the daemon scans the roots that came back in the next step")]
 pub async fn run_scan_of_roots(config: &Config, roots: &[String]) -> Result<ConfiguredScanOutcome> {
     let mut database = Database::open(&config.database_path())?;
     scan_configured_paths_outcome(&mut database, config, Some(roots)).await
@@ -453,6 +452,40 @@ pub fn deleted_references(changes: &[UsnChange]) -> Vec<u64> {
         }
     }
     deleted.into_iter().collect()
+}
+
+/// Check if a path is accessible.
+///
+/// This function handles the case where `Path::exists()` returns false for mapped network drives
+/// when running in an elevated process.
+/// On Windows, network drive mappings are per-session and per-elevation level,
+/// so an admin process won't see drives mapped in the non-elevated user session.
+///
+/// For drive letter paths, we attempt to read the directory to verify accessibility
+/// rather than relying solely on `exists()`.
+pub fn is_path_accessible(path: &Path) -> bool {
+    // First try the simple exists check
+    if path.exists() {
+        return true;
+    }
+
+    // For drive letter paths, try to actually access the drive
+    // This can succeed even when exists() returns false for network drives
+    if is_drive_letter_path(path) {
+        // Normalize to root if it's just "X:" without trailing backslash
+        let root_path = if path.to_string_lossy().len() == 2 {
+            PathBuf::from(format!("{}\\", path.display()))
+        } else {
+            path.to_path_buf()
+        };
+
+        // Try to read the directory - this is more reliable than exists()
+        if std::fs::read_dir(&root_path).is_ok() {
+            return true;
+        }
+    }
+
+    false
 }
 
 /// Scan all configured paths or auto-detected NTFS volumes and report unavailable roots separately from task failures.
@@ -943,40 +976,6 @@ fn keep_last_scan_time(database: &Database, result: &mut ScanResult) {
 /// Check if a path looks like a drive letter path (e.g., "X:", "X:\", "X:\Data").
 fn is_drive_letter_path(path: &Path) -> bool {
     extract_drive_letter(path).is_some()
-}
-
-/// Check if a path is accessible.
-///
-/// This function handles the case where `Path::exists()` returns false for mapped network drives
-/// when running in an elevated process.
-/// On Windows, network drive mappings are per-session and per-elevation level,
-/// so an admin process won't see drives mapped in the non-elevated user session.
-///
-/// For drive letter paths, we attempt to read the directory to verify accessibility
-/// rather than relying solely on `exists()`.
-fn is_path_accessible(path: &Path) -> bool {
-    // First try the simple exists check
-    if path.exists() {
-        return true;
-    }
-
-    // For drive letter paths, try to actually access the drive
-    // This can succeed even when exists() returns false for network drives
-    if is_drive_letter_path(path) {
-        // Normalize to root if it's just "X:" without trailing backslash
-        let root_path = if path.to_string_lossy().len() == 2 {
-            PathBuf::from(format!("{}\\", path.display()))
-        } else {
-            path.to_path_buf()
-        };
-
-        // Try to read the directory - this is more reliable than exists()
-        if std::fs::read_dir(&root_path).is_ok() {
-            return true;
-        }
-    }
-
-    false
 }
 
 /// Create volume info for a directory-based scan.

@@ -1,10 +1,10 @@
 //! Choosing when the running daemon scans, and why.
 //!
-//! [`ScanSchedule`] holds the intervals, the times of the last scan and the last check for returned drives,
-//! and the failures of each drive, which wait longer each time they repeat.
+//! [`ScanSchedule`] holds the intervals, the times of the last scan and the last check for returned roots,
+//! the roots that were unavailable, and the failures of each drive, which wait longer each time they repeat.
 //! It reads no clock, so every method takes the current time as an argument.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::time::{Duration, Instant};
 
 /// Shortest and longest wait in seconds before a failed or unavailable root is tried again.
@@ -17,8 +17,10 @@ pub struct ScanSchedule {
     scan_interval: Duration,
     /// When the last scan started or ended.
     last_scan: Instant,
-    /// When the daemon last checked whether a drive is back.
-    last_drive_check: Instant,
+    /// When the daemon last checked whether a drive or a root is back.
+    last_root_check: Instant,
+    /// Configured roots that could not be accessed when they were scanned last.
+    unavailable_roots: BTreeSet<String>,
     /// Failures of each drive since its journal was last followed without one.
     drive_failures: HashMap<char, DriveFailures>,
 }
@@ -34,8 +36,6 @@ pub struct ScanConditions {
     pub live_failure: bool,
     /// An earlier failure still waits for a scan.
     pub needs_recovery: bool,
-    /// A configured root was unavailable or has no watch yet.
-    pub has_unavailable_roots: bool,
     /// Monitoring is paused.
     pub is_paused: bool,
     /// A file watcher runs.
@@ -58,8 +58,6 @@ struct DriveFailures {
 pub enum ScanReason {
     /// Changes were lost, so the index no longer matches the disk.
     Recovery,
-    /// A root that was unavailable may be back.
-    UnavailableRoots,
     /// The watcher may have missed changes of the watched paths.
     WatcherRequest,
     /// The scan interval of the watched paths has passed.
@@ -72,7 +70,8 @@ impl ScanSchedule {
         Self {
             scan_interval: Duration::from_secs(scan_interval_seconds),
             last_scan: now,
-            last_drive_check: now,
+            last_root_check: now,
+            unavailable_roots: BTreeSet::new(),
             drive_failures: HashMap::new(),
         }
     }
@@ -83,9 +82,6 @@ impl ScanSchedule {
         let can_retry = elapsed >= self.retry_interval();
         if !conditions.is_paused && (conditions.live_failure || conditions.needs_recovery && can_retry) {
             return Some(ScanReason::Recovery);
-        }
-        if conditions.has_unavailable_roots && can_retry {
-            return Some(ScanReason::UnavailableRoots);
         }
         if conditions.is_paused || !conditions.has_watcher {
             return None;
@@ -101,13 +97,31 @@ impl ScanSchedule {
         self.last_scan = now;
     }
 
-    /// Whether to check at `now` if an absent drive is back, which also starts the wait for the next check.
-    pub fn take_drive_check(&mut self, now: Instant) -> bool {
-        let is_due = now.saturating_duration_since(self.last_drive_check) >= self.retry_interval();
+    /// Whether to check at `now` if absent drives and unavailable roots are back,
+    /// which also starts the wait for the next check.
+    pub fn take_root_check(&mut self, now: Instant) -> bool {
+        let is_due = now.saturating_duration_since(self.last_root_check) >= self.retry_interval();
         if is_due {
-            self.last_drive_check = now;
+            self.last_root_check = now;
         }
         is_due
+    }
+
+    /// Replace the unavailable roots with those of a scan of every configured root.
+    pub fn set_unavailable_roots(&mut self, roots: impl IntoIterator<Item = String>) {
+        self.unavailable_roots = roots.into_iter().collect();
+    }
+
+    /// Add roots that could not be scanned.
+    pub fn add_unavailable_roots(&mut self, roots: impl IntoIterator<Item = String>) {
+        self.unavailable_roots.extend(roots);
+    }
+
+    /// Take out the unavailable roots that `is_accessible` finds again, which each need one scan.
+    pub fn take_returned_roots(&mut self, is_accessible: impl Fn(&str) -> bool) -> Vec<String> {
+        self.unavailable_roots
+            .extract_if(.., |root| is_accessible(root))
+            .collect()
     }
 
     /// Record that the journal of `drive` could not be read or applied, or that its monitor did not start.
@@ -230,21 +244,25 @@ mod test_scan_schedule {
     }
 
     #[test]
-    fn unavailable_roots_wait_for_the_retry_interval() {
+    fn unavailable_root_is_scanned_once_when_it_is_back() {
         let start = Instant::now();
-        let mut schedule = ScanSchedule::new(10, start);
-        let conditions = ScanConditions {
-            has_unavailable_roots: true,
-            ..ScanConditions::default()
-        };
+        let mut schedule = ScanSchedule::new(3600, start);
+        schedule.set_unavailable_roots(["share".to_string(), "disk".to_string()]);
 
-        assert_eq!(schedule.next_scan(conditions, start + seconds(9)), None);
+        assert_eq!(schedule.take_returned_roots(|_| false), Vec::<String>::new());
         assert_eq!(
-            schedule.next_scan(conditions, start + seconds(10)),
-            Some(ScanReason::UnavailableRoots)
+            schedule.next_scan(ScanConditions::default(), start + seconds(3599)),
+            None
         );
-        schedule.record_scan(start + seconds(10));
-        assert_eq!(schedule.next_scan(conditions, start + seconds(19)), None);
+
+        assert_eq!(schedule.take_returned_roots(|root| root == "disk"), ["disk"]);
+        assert_eq!(
+            schedule.take_returned_roots(|root| root == "disk"),
+            Vec::<String>::new()
+        );
+
+        schedule.add_unavailable_roots(["disk".to_string()]);
+        assert_eq!(schedule.take_returned_roots(|_| true), ["disk", "share"]);
     }
 
     #[test]
@@ -274,13 +292,13 @@ mod test_scan_schedule {
     }
 
     #[test]
-    fn absent_drives_are_checked_at_the_retry_interval() {
+    fn absent_roots_are_checked_at_the_retry_interval() {
         let start = Instant::now();
         let mut schedule = ScanSchedule::new(1, start);
 
-        assert!(!schedule.take_drive_check(start + seconds(4)));
-        assert!(schedule.take_drive_check(start + seconds(5)));
-        assert!(!schedule.take_drive_check(start + seconds(9)));
-        assert!(schedule.take_drive_check(start + seconds(10)));
+        assert!(!schedule.take_root_check(start + seconds(4)));
+        assert!(schedule.take_root_check(start + seconds(5)));
+        assert!(!schedule.take_root_check(start + seconds(9)));
+        assert!(schedule.take_root_check(start + seconds(10)));
     }
 }

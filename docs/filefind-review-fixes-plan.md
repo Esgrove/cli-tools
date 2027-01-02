@@ -244,7 +244,7 @@ Each retry scans every accessible root again, every 60 seconds or less, for as l
 The review did not count this as a defect, since the retry is what brings a root back.
 Scanning only the root that came back is decided, see "Decisions".
 
-- [ ] **2.7** `filefind-daemon: scan only the root that came back`
+- [x] **2.7** `filefind-daemon: scan only the root that came back`
 
   Two commits. The first one adds the scan of chosen roots to the scanner,
   with the summary `filefind-daemon: scan a chosen set of the configured roots`.
