@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+use cli_tools_common::mount_root_is_available;
 #[cfg(all(test, windows))]
 use notify::EventKind;
 #[cfg(all(test, windows))]
@@ -185,6 +186,7 @@ impl FileWatcher {
 
         // Spawn async task to process events with debouncing
         let process_shutdown = shutdown.clone();
+        let rescan_needed = Arc::clone(&self.rescan_needed);
         let watcher_handle = Arc::clone(&self.watcher);
         let debounce_duration = Duration::from_millis(debounce_ms);
         tokio::spawn(async move {
@@ -198,6 +200,9 @@ impl FileWatcher {
                 match tokio::time::timeout(poll_interval, notify_rx.recv()).await {
                     Ok(Some(event)) => {
                         pending_events.ingest_with_scope(event, &scope, std::time::Instant::now());
+                        if pending_events.take_unavailable_root() {
+                            rescan_needed.store(true, Ordering::Release);
+                        }
                     }
                     Ok(None) => break,
                     Err(_) => { /* Timeout – check for events to flush */ }
@@ -306,6 +311,17 @@ impl FileWatcher {
     #[must_use]
     pub fn watched_paths(&self) -> &[PathBuf] {
         &self.watched_paths
+    }
+
+    /// Return whether `path` is missing because its watched root or its volume is, rather than deleted by itself.
+    #[must_use]
+    pub fn is_root_gone(&self, path: &Path) -> bool {
+        let root = self
+            .watched_paths
+            .iter()
+            .filter(|root| path.starts_with(root))
+            .max_by_key(|root| root.components().count());
+        !is_root_available(path, root.map(PathBuf::as_path))
     }
 
     /// Get the exclusion patterns.
@@ -604,6 +620,12 @@ pub async fn scan_directory_report_with_scope(root: &Path, scope: &IndexScope) -
 #[cfg(test)]
 pub fn matches_exclude_patterns(path_str: &str, exclude_patterns: &[String]) -> bool {
     matches_exclude_rules(path_str, exclude_patterns)
+}
+
+/// Return whether the watched `root` of `path` and the volume it is on are there,
+/// so that a missing `path` was deleted and did not go away with them.
+fn is_root_available(path: &Path, root: Option<&Path>) -> bool {
+    mount_root_is_available(path) && root.is_none_or(|root| matches!(root.try_exists(), Ok(true)))
 }
 
 #[cfg(test)]

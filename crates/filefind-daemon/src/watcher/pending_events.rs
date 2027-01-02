@@ -19,6 +19,8 @@ use filefind_common::types::FileChangeEvent;
 use filefind_common::{IndexScope, extract_drive_letter_from_str};
 use tracing::warn;
 
+use super::is_root_available;
+
 /// Changes waiting for their debounce period, keyed by the path they apply to.
 #[derive(Debug, Default)]
 pub(super) struct PendingEvents {
@@ -30,6 +32,8 @@ pub(super) struct PendingEvents {
     rename_sources: VecDeque<PendingRenameSource>,
     /// Sequence number given to the next recorded change.
     next_sequence: u64,
+    /// A path was missing while its watched root or its volume was gone, so only a scan can tell what happened to it.
+    has_unavailable_root: bool,
 }
 
 /// A pending debounced file change paired with when it was first seen.
@@ -128,8 +132,11 @@ impl PendingEvents {
                     }
                     let change = if path.exists() {
                         FileChangeEvent::Created(path.clone())
-                    } else {
+                    } else if is_available(&path, scope) {
                         FileChangeEvent::Deleted(path.clone())
+                    } else {
+                        self.has_unavailable_root = true;
+                        continue;
                     };
                     self.insert(path, change, now);
                 }
@@ -144,11 +151,32 @@ impl PendingEvents {
                         EventKind::Remove(_) => FileChangeEvent::Deleted(path.clone()),
                         _ => FileChangeEvent::Modified(path.clone()),
                     };
+                    let is_late_modification = matches!(change, FileChangeEvent::Modified(_))
+                        && matches!(
+                            self.changes.get(&path),
+                            Some(PendingChange {
+                                event: FileChangeEvent::Deleted(_),
+                                ..
+                            })
+                        );
+                    // A late modification of a deleted path changes nothing, unless the path exists again.
+                    if is_late_modification && std::fs::symlink_metadata(&path).is_err() {
+                        if !is_available(&path, scope) {
+                            self.has_unavailable_root = true;
+                            self.changes.remove(&path);
+                        }
+                        continue;
+                    }
                     self.insert(path, change, now);
                 }
             }
             _ => {}
         }
+    }
+
+    /// Return whether a path went missing with its watched root or its volume since the last call.
+    pub(super) const fn take_unavailable_root(&mut self) -> bool {
+        std::mem::replace(&mut self.has_unavailable_root, false)
     }
 
     /// Test helper that ingests an event using only directory exclusion rules.
@@ -266,22 +294,20 @@ impl PendingEvents {
         }
     }
 
-    /// Record a change for `path`, keeping a pending create, rename, or delete when a stale modify arrives afterwards.
+    /// Record a change for `path`, keeping a pending create or rename when a modify arrives afterwards.
     fn insert(&mut self, path: PathBuf, change: FileChangeEvent, now: Instant) {
         let sequence = self.next_sequence();
         let mut detached_origin = None;
         self.changes
             .entry(path)
             .and_modify(|pending| {
-                let keeps_existing = match (&pending.event, &change) {
-                    (FileChangeEvent::Created(_) | FileChangeEvent::Renamed { .. }, FileChangeEvent::Modified(_)) => {
-                        true
-                    }
-                    (FileChangeEvent::Deleted(_), FileChangeEvent::Modified(modified_path)) => {
-                        std::fs::symlink_metadata(modified_path).is_err()
-                    }
-                    _ => false,
-                };
+                let keeps_existing = matches!(
+                    (&pending.event, &change),
+                    (
+                        FileChangeEvent::Created(_) | FileChangeEvent::Renamed { .. },
+                        FileChangeEvent::Modified(_)
+                    )
+                );
                 if !keeps_existing {
                     if let FileChangeEvent::Renamed { from: original, .. } = &pending.event {
                         detached_origin = Some(PendingChange {
@@ -316,6 +342,12 @@ impl PendingEvents {
 fn in_arrival_order(mut changes: Vec<(u64, FileChangeEvent)>) -> Vec<FileChangeEvent> {
     changes.sort_unstable_by_key(|(sequence, _)| *sequence);
     changes.into_iter().map(|(_, change)| change).collect()
+}
+
+/// Return whether the watched root and the volume of `path` are there.
+fn is_available(path: &Path, scope: &IndexScope) -> bool {
+    let root = path.to_str().and_then(|path| scope.most_specific_root(path));
+    is_root_available(path, root.map(Path::new))
 }
 
 /// Compute the watched-root or volume key used to keep rename pairing within one root or volume.
@@ -870,5 +902,71 @@ mod test_rename_pairing_safety {
             describe(&excluded_to_excluded.take_due(start + DEBOUNCE, DEBOUNCE)),
             Vec::<String>::new()
         );
+    }
+}
+
+#[cfg(test)]
+mod test_unavailable_roots {
+    use std::fs;
+
+    use cli_tools_common::test_support::TempTree;
+    use notify::event::{DataChange, RemoveKind};
+
+    use super::*;
+
+    fn event(kind: EventKind, path: &Path) -> Event {
+        Event::new(kind).add_path(path.to_path_buf())
+    }
+
+    fn scope_of(root: &Path) -> IndexScope {
+        IndexScope::new(vec![root.to_string_lossy().into_owned()], Vec::new(), Vec::new())
+    }
+
+    fn described(pending: &mut PendingEvents) -> Vec<String> {
+        pending.take_all().iter().map(ToString::to_string).collect()
+    }
+
+    /// Ingest a rename half that does not say which side it is, and a late modification of a deleted path.
+    fn ingest_missing_path(pending: &mut PendingEvents, root: &Path, kinds: &[EventKind]) {
+        for kind in kinds {
+            pending.ingest_with_scope(event(*kind, &root.join("directory")), &scope_of(root), Instant::now());
+        }
+    }
+
+    const RENAME_HALF: [EventKind; 1] = [EventKind::Modify(ModifyKind::Name(RenameMode::Any))];
+    const LATE_MODIFICATION: [EventKind; 2] = [
+        EventKind::Remove(RemoveKind::Folder),
+        EventKind::Modify(ModifyKind::Data(DataChange::Any)),
+    ];
+
+    #[test]
+    fn missing_path_below_a_missing_root_is_left_to_a_scan() {
+        let tree = TempTree::new();
+        let root = tree.path().join("gone");
+
+        for kinds in [RENAME_HALF.as_slice(), LATE_MODIFICATION.as_slice()] {
+            let mut pending = PendingEvents::new();
+            ingest_missing_path(&mut pending, &root, kinds);
+
+            assert!(pending.take_unavailable_root());
+            assert!(!pending.take_unavailable_root());
+            assert_eq!(described(&mut pending), Vec::<String>::new());
+        }
+    }
+
+    #[test]
+    fn missing_path_below_an_existing_root_is_deleted() {
+        let tree = TempTree::new();
+        let root = tree.path().join("root");
+        fs::create_dir(&root).unwrap();
+        let deleted = FileChangeEvent::Deleted(root.join("directory")).to_string();
+
+        for kinds in [RENAME_HALF.as_slice(), LATE_MODIFICATION.as_slice()] {
+            let mut pending = PendingEvents::new();
+            ingest_missing_path(&mut pending, &root, kinds);
+
+            assert!(!pending.take_unavailable_root());
+            assert_eq!(described(&mut pending), std::slice::from_ref(&deleted));
+        }
     }
 }

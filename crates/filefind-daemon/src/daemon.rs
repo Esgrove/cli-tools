@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use cli_tools_common::{PathChange, file_reference, print_cyan, print_green, print_yellow};
+use cli_tools_common::{PathChange, file_reference, mount_root_is_available, print_cyan, print_green, print_yellow};
 use filefind_common::scope::find_most_specific_volume;
 use filefind_common::{
     Config, DaemonStateInfo, Database, FileChangeEvent, FileEntry, IndexScope, IndexUpdater, IndexedVolume,
@@ -1573,7 +1573,11 @@ impl Daemon {
                 }
                 true
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => self.handle_deleted_event(writes, path),
+            // The record of a drive that went away is read again once the drive is back.
+            Err(_) if journal_file.is_some() && !mount_root_is_available(path) => false,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                self.keeps_unavailable_entries(path) || self.handle_deleted_event(writes, path)
+            }
             Err(_) => true,
         }
     }
@@ -1602,6 +1606,9 @@ impl Daemon {
         }
 
         let to_metadata = std::fs::metadata(to).ok();
+        if to_metadata.is_none() && self.keeps_unavailable_entries(to) {
+            return true;
+        }
 
         if previous.is_some_and(|entry| entry.is_directory) {
             // Do not rebase an indexed directory subtree under a destination that exists on disk as a regular file.
@@ -2064,6 +2071,24 @@ impl Daemon {
             }
         };
         Self::remove_indexed_path(writes, &path_str, is_directory)
+    }
+
+    /// Whether the missing `path` went away with its watched root or its volume, which requests a scan.
+    ///
+    /// Its entries then stay, as those of a disconnected drive do.
+    fn keeps_unavailable_entries(&self, path: &Path) -> bool {
+        let Some(watcher) = &self.file_watcher else {
+            return false;
+        };
+        if !watcher.is_root_gone(path) {
+            return false;
+        }
+        warn!(
+            "The root of a missing path is gone too, keeping its entries: {}",
+            path.display()
+        );
+        watcher.request_rescan();
+        true
     }
 
     /// Delete one indexed file or directory subtree from the index through `writes`.
@@ -6775,5 +6800,81 @@ mod test_returned_roots {
         assert_eq!(daemon.take_returned_roots(), Vec::<String>::new());
         assert_eq!(daemon.schedule.next_scan(daemon.scan_conditions(false, now), now), None);
         daemon.stop();
+    }
+}
+
+#[cfg(test)]
+mod test_missing_paths_below_a_watched_root {
+    use std::fs;
+
+    use cli_tools_common::test_support::TempTree;
+
+    use super::*;
+
+    /// A daemon that watches "root" in `tree` and has indexed "root/directory/file.txt".
+    fn daemon_for(tree: &TempTree) -> (Daemon, PathBuf) {
+        let root = tree.path().join("root");
+        let directory = root.join("directory");
+        fs::create_dir_all(&directory).unwrap();
+        let root_path = root.to_string_lossy().into_owned();
+        let mut config = Config::default();
+        config.daemon.paths = vec![root_path.clone()];
+        let mut daemon = Daemon::new(config, DaemonOptions::default());
+        let database = Database::open_in_memory().unwrap();
+        let volume_id = database
+            .upsert_volume(&IndexedVolume::new_walked(&root_path, VolumeType::Local))
+            .unwrap();
+        for (path, name, is_directory) in [
+            (directory.clone(), "directory", true),
+            (directory.join("file.txt"), "file.txt", false),
+        ] {
+            let path = path.to_string_lossy().into_owned();
+            database
+                .insert_file(&FileEntry::new(volume_id, name.into(), path, is_directory))
+                .unwrap();
+        }
+        daemon.database = Some(Arc::new(database));
+        daemon.build_path_cache().unwrap();
+        daemon.file_watcher = Some(FileWatcher::new(vec![root], Vec::new(), 100, true));
+        (daemon, directory)
+    }
+
+    fn indexed_count(daemon: &Daemon) -> usize {
+        daemon.database.as_ref().unwrap().get_all_files().unwrap().len()
+    }
+
+    fn events(directory: &Path) -> [FileChangeEvent; 2] {
+        [
+            FileChangeEvent::Modified(directory.to_path_buf()),
+            FileChangeEvent::Renamed {
+                from: directory.join("file.txt"),
+                to: directory.join("renamed.txt"),
+            },
+        ]
+    }
+
+    #[test]
+    fn entries_stay_when_the_root_is_gone_too() {
+        let tree = TempTree::new();
+        let (daemon, directory) = daemon_for(&tree);
+        fs::remove_dir_all(tree.path().join("root")).unwrap();
+
+        for event in events(&directory) {
+            assert!(daemon.apply_change_event(event, None));
+            assert_eq!(indexed_count(&daemon), 2);
+            assert!(daemon.file_watcher.as_ref().unwrap().take_rescan_request());
+        }
+    }
+
+    #[test]
+    fn subtree_is_removed_when_only_the_directory_is_gone() {
+        let tree = TempTree::new();
+        let (daemon, directory) = daemon_for(&tree);
+        fs::remove_dir_all(&directory).unwrap();
+
+        assert!(daemon.apply_change_event(FileChangeEvent::Modified(directory), None));
+
+        assert_eq!(indexed_count(&daemon), 0);
+        assert!(!daemon.file_watcher.as_ref().unwrap().take_rescan_request());
     }
 }

@@ -358,7 +358,7 @@ The pruner already refuses this case with `mount_root_is_available`.
 The same unguarded probes are in `watcher/pending_events.rs` (lines 129 to 133 and 280 to 282).
 Which error Windows returns at the moment of the disconnect was not run.
 
-- [ ] **4.1** `filefind-daemon: keep the entries of a path whose volume is gone`
+- [x] **4.1** `filefind-daemon: keep the entries of a path whose volume is gone`
 
   Tests with a `TempTree` root that is watched and indexed:
 

@@ -133,6 +133,8 @@ and the root `AGENTS.md` for the general workspace rules.
 - A delete event for a watched root never removes entries,
   since `notify` also reports the root as removed when its share goes away.
   It requests a scan, and the pruner decides what is missing.
+- A modified or renamed path that is missing on disk counts as deleted only while its watched root and its volume exist.
+  Otherwise its entries stay and a scan is requested, since the share or the drive has gone away.
 - Walks the directories for the initial scan with `filefind_common::walk` on the blocking pool.
 - Receives change notifications in real time, debounced before they reach the daemon.
 - Renames become a single rename change when both the old and the new name are known.
