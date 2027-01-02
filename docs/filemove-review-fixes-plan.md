@@ -90,7 +90,7 @@ The file is reported as failed and its source stays.
   The directory and dangling cases must fail on macOS before the fix.
   This commit holds the failing tests together with the fix of 1.2 when the hooks refuse a red commit.
 
-- [ ] **1.2** `filemove: hash only sources that are verified`
+- [x] **1.2** `filemove: hash only sources that are verified`
 
   In `SystemBackend::stage`, call `read_through_cache` only when the staged copy has a source identity:
 

@@ -223,7 +223,10 @@ impl TransferBackend for SystemBackend {
             return stage_file_copy_pipelined(source, target, options, self.pipeline, observe, progress);
         }
         let copy = stage_file_copy(source, target, options, Some(progress))?;
-        if let Some(observe) = observe {
+        // A link has no contents of its own, so its copy is never compared with a hash.
+        if let Some(observe) = observe
+            && copy.source_identity().is_some()
+        {
             // A small file is still in the cache, so this does not reach the drive again.
             read_through_cache(source, observe)?;
         }
