@@ -768,6 +768,10 @@ impl Shared {
     /// Run a job until it ends or stops, and start the jobs that waited for it.
     fn run(this: &Arc<Self>, mut run: JobRun) {
         this.wait_for_cleanups(&run);
+        // A cleanup that ended while the run waited may have noted files that the last run moved.
+        if let Ok(job) = this.lock().job(run.id) {
+            run.earlier.clone_from(&job.earlier);
+        }
         let cleanup = clean_up_after_crash(&run.interrupted);
         this.note_moved(run.id, run.job.operation, &run.files, &mut run.earlier, &cleanup.moved);
         let run = &run;
