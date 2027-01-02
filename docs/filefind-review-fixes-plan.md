@@ -967,7 +967,7 @@ Its `<img>` requests to `/api/search` are served too, each a scan of the index.
   Test: the arguments built for the child hold the log level and the verbose flag that were given.
   Take the argument list out of the function for it.
 
-- [ ] **13.2** `filefind-daemon: keep the lifecycle test logs out of the home directory` (P3, confirmed on this machine)
+- [x] **13.2** `filefind-daemon: keep the lifecycle test logs out of the home directory` (P3, confirmed on this machine)
 
   `windows_daemon_lifecycle_tests.rs` (lines 141 to 154) sends the output of the daemon to a file,
   so the daemon logs to `get_log_directory()`, which is below the real home directory on Windows.

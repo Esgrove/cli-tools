@@ -21,6 +21,7 @@ pub fn isolated_command(program: impl AsRef<OsStr>, home: &Path) -> Command {
         .env("CLI_TOOLS_DB", home.join("cli-tools.redb"))
         .env("FILEFIND_DB", home.join("filefind.redb"))
         .env("FILEFIND_CONFIG", home.join("filefind.toml"))
+        .env("FILEFIND_LOG_DIR", home.join("logs"))
         .env("NO_COLOR", "1")
         .stdin(Stdio::null());
     command
@@ -67,7 +68,13 @@ mod test_cli {
 
         assert_eq!(environment["CLI_TOOLS_CONFIG"], Some(OsString::new()));
         assert_eq!(environment["CARGO_MANIFEST_DIR"], None);
-        for name in ["HOME", "CLI_TOOLS_DB", "FILEFIND_DB", "FILEFIND_CONFIG"] {
+        for name in [
+            "HOME",
+            "CLI_TOOLS_DB",
+            "FILEFIND_DB",
+            "FILEFIND_CONFIG",
+            "FILEFIND_LOG_DIR",
+        ] {
             let value = environment[name].as_ref().expect("the path should be set");
             assert!(Path::new(value).starts_with(home), "{name} is {}", value.display());
         }

@@ -2,7 +2,7 @@
 //!
 //! Spawns the compiled `filefindd` binary with a private `FILEFIND_CONFIG`, `FILEFIND_DB`,
 //! and a uniquely named `FILEFIND_IPC_PATH` pipe, indexing two temporary roots.
-//! The daemon runs in the foreground, so it logs to its console and writes no log file.
+//! The daemon has no terminal, so it logs to a file, which `FILEFIND_LOG_DIR` keeps in the private directory.
 //! The host index and a running daemon are never touched.
 //! Without administrator rights the roots are walked and watched,
 //! and with them the daemon reads the MFT and follows the USN journal of their drive,
@@ -158,15 +158,27 @@ impl DaemonSandbox {
         self.runtime_dir.path().join("daemon.log")
     }
 
+    /// Return the text of the log files the daemons of this sandbox wrote.
+    fn daemon_log(&self) -> String {
+        let Ok(entries) = fs::read_dir(log_directory(&self.config_path)) else {
+            return String::new();
+        };
+        entries
+            .flatten()
+            .filter_map(|entry| fs::read_to_string(entry.path()).ok())
+            .collect()
+    }
+
     /// Wait until the daemon reports that it is running,
     /// failing with the last status and the daemon output otherwise.
     fn assert_running(&self, client: &IpcClient, label: &str) {
         let running = wait_until_running(client);
         assert!(
             running,
-            "{label} did not reach Running\nlast status: {:?}\ndaemon output:\n{}",
+            "{label} did not reach Running\nlast status: {:?}\ndaemon output:\n{}\ndaemon log:\n{}",
             client.get_status(),
-            fs::read_to_string(self.daemon_log_path()).unwrap_or_default()
+            fs::read_to_string(self.daemon_log_path()).unwrap_or_default(),
+            self.daemon_log()
         );
     }
 
@@ -204,6 +216,11 @@ fn unique_pipe_path() -> PathBuf {
     ))
 }
 
+/// Directory of the log files of a daemon that reads `config_path`.
+fn log_directory(config_path: &Path) -> PathBuf {
+    config_path.with_file_name("logs")
+}
+
 /// Build a `filefindd` command that reads only the given config, database, and pipe.
 fn isolated_command(args: &[&str], config_path: &Path, database_path: &Path, pipe_path: &Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_filefindd"));
@@ -212,6 +229,7 @@ fn isolated_command(args: &[&str], config_path: &Path, database_path: &Path, pip
         .env("FILEFIND_CONFIG", config_path)
         .env("FILEFIND_DB", database_path)
         .env("FILEFIND_IPC_PATH", pipe_path)
+        .env("FILEFIND_LOG_DIR", log_directory(config_path))
         .env("NO_COLOR", "1")
         .stdin(Stdio::null());
     command
@@ -386,6 +404,11 @@ fn daemon_lifecycle_follows_two_roots_and_reconciles_across_a_restart() {
 
     verify_offline_edits_reconcile_on_restart(&sandbox, &first_root, &second_root);
     assert!(sandbox.runtime_dir.path().join("filefind.redb").is_file());
+    let pipe_name = sandbox.pipe_path.to_string_lossy();
+    assert!(
+        sandbox.daemon_log().contains(pipe_name.as_ref()),
+        "the log of the daemon belongs in the directory of the test"
+    );
 }
 
 #[test]

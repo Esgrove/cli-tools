@@ -63,6 +63,9 @@ pub use web_query::{
     WebSortField, classify_extension, compute_share_bps, expand_dot_patterns, extract_extension_lower,
 };
 
+/// Environment variable with the directory of the log files, which tests set to keep them out of the home directory.
+pub const LOG_DIRECTORY_ENV: &str = "FILEFIND_LOG_DIR";
+
 /// Project name constant.
 pub const PROJECT_NAME: &str = "filefind";
 
@@ -590,18 +593,21 @@ pub fn strip_prefix_ignore_case<'a>(text: &'a str, prefix_lower: &str) -> Option
     remaining_prefix.is_empty().then_some("")
 }
 
-/// Get the log directory path: `~/logs/filefind/`.
+/// Get the log directory path: `~/logs/filefind/`, or the directory that `FILEFIND_LOG_DIR` names.
 ///
 /// # Examples
 ///
 /// ```
 /// let log_dir = filefind_common::get_log_directory().expect("should resolve home dir");
-/// assert!(log_dir.ends_with("logs/filefind") || log_dir.ends_with(r"logs\filefind"));
+/// assert!(std::env::var_os("FILEFIND_LOG_DIR").is_some() || log_dir.ends_with("logs/filefind"));
 /// ```
 ///
 /// # Errors
 /// Returns an error if the home directory cannot be determined.
 pub fn get_log_directory() -> Result<PathBuf> {
+    if let Some(directory) = std::env::var_os(LOG_DIRECTORY_ENV).filter(|directory| !directory.is_empty()) {
+        return Ok(PathBuf::from(directory));
+    }
     let home = dirs::home_dir().context("Could not determine home directory")?;
     Ok(home.join("logs").join(PROJECT_NAME))
 }
@@ -883,6 +889,9 @@ mod tests {
 
     #[test]
     fn test_get_log_directory() {
+        if std::env::var_os(LOG_DIRECTORY_ENV).is_some() {
+            return;
+        }
         let result = get_log_directory();
         assert!(result.is_ok());
 

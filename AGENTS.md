@@ -722,6 +722,8 @@ Do not wrap prose by splitting a sentence at an arbitrary point in the middle.
   and skip the index in code that runs in process under `cfg(test)`.
   `IndexFixture::indexed_paths` applies the queued changes first,
   and `pending_change_count` shows that a run queued its changes.
+- Tests that start `filefindd` set `FILEFIND_LOG_DIR` to a temporary directory,
+  since a daemon without a terminal logs to a file below the home directory.
 - CLI tests start the binary with `cli_tools_common::test_support::isolated_command`,
   which points the config, the shared database, and the filefind index at a temporary home directory,
   and check the run with `assert_success`, `stdout`, and `stderr` from the same module.

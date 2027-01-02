@@ -148,6 +148,7 @@ The other filefind crates have their own `AGENTS.md`:
 User configuration is read from `~/.config/filefind.toml`,
 or from the file the `FILEFIND_CONFIG` environment variable names.
 `FILEFIND_DB` overrides the index database path.
+`FILEFIND_LOG_DIR` overrides the log directory `~/logs/filefind` of the daemon and the tray.
 Tool tests set it, and `FILEFIND_CONFIG` to a missing file, so they never touch the user's real index.
 A file that cannot be read or parsed is an error in the daemon and the CLI,
 and a warning that the queue and the index reads return, which then touch no index.
