@@ -702,7 +702,7 @@ and the tools stop queuing their changes, both without a message.
   Keys of existing databases were written by the old function,
   so bump `INDEX_SCHEMA_VERSION` with a migration step that rebuilds the folded path index.
 
-- [ ] **8.2** `filefind-common: keep both paths of a hard link in the stale path cleanup` (P3, latent)
+- [x] **8.2** `filefind-common: keep both paths of a hard link in the stale path cleanup` (P3, latent)
 
   `delete_stale_mft_paths` (`database.rs`, lines 959 to 1042) deletes both rows of two entries with one reference
   when the secondary indexes exist, and one of them when they are dropped.

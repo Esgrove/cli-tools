@@ -949,9 +949,10 @@ impl Database {
         Ok(total_deleted)
     }
 
-    /// Delete stale rows on `volume_id` whose MFT reference belongs to a different path in `entries`.
+    /// Delete stale rows on `volume_id` whose MFT reference belongs only to other paths in `entries`.
     ///
     /// Entries without an MFT reference are skipped.
+    /// Several entries with one reference are the names of a hard-linked file, and all of them stay.
     /// Returns the number of stale rows removed.
     ///
     /// # Errors
@@ -963,45 +964,40 @@ impl Database {
             .context("Failed to begin stale MFT cleanup transaction")?;
         let secondary_active = secondary_indexes_active_in_write(&write_transaction)?;
         let mut stale: Vec<(String, u64)> = Vec::new();
-        let mut seen = HashSet::new();
+        let mut expected_paths: HashMap<u64, HashSet<&str>> = HashMap::with_capacity(entries.len());
+        for entry in entries {
+            if let Some(reference) = entry.mft_reference {
+                expected_paths
+                    .entry(reference)
+                    .or_default()
+                    .insert(entry.full_path.as_str());
+            }
+        }
 
         if secondary_active {
             let mft_table = write_transaction.open_multimap_table(FILES_BY_MFT_TABLE)?;
-            for entry in entries {
-                let Some(reference) = entry.mft_reference else {
-                    continue;
-                };
+            for (&reference, expected) in &expected_paths {
                 for value in mft_table.get((volume_id, reference))? {
                     let guard = value?;
                     let existing_path = guard.value();
-                    if existing_path != entry.full_path && seen.insert(existing_path.to_string()) {
+                    if !expected.contains(existing_path) {
                         stale.push((existing_path.to_string(), reference));
                     }
                 }
             }
-        } else {
-            let expected: HashMap<u64, &str> = entries
-                .iter()
-                .filter_map(|entry| {
-                    entry
-                        .mft_reference
-                        .map(|reference| (reference, entry.full_path.as_str()))
-                })
-                .collect();
-            if !expected.is_empty() {
-                let files_table = write_transaction.open_table(FILES_TABLE)?;
-                for row in files_table.iter()? {
-                    let (path_guard, file_guard) = row?;
-                    let stored = file_guard.value();
-                    if stored.volume_id == volume_id
-                        && let Some(reference) = stored.mft_reference
-                        && let Some(&expected_path) = expected.get(&reference)
-                    {
-                        let existing_path = path_guard.value();
-                        if existing_path != expected_path {
-                            stale.push((existing_path.to_string(), reference));
-                        }
-                    }
+        } else if !expected_paths.is_empty() {
+            let files_table = write_transaction.open_table(FILES_TABLE)?;
+            for row in files_table.iter()? {
+                let (path_guard, file_guard) = row?;
+                let stored = file_guard.value();
+                let existing_path = path_guard.value();
+                if stored.volume_id == volume_id
+                    && let Some(reference) = stored.mft_reference
+                    && expected_paths
+                        .get(&reference)
+                        .is_some_and(|expected| !expected.contains(existing_path))
+                {
+                    stale.push((existing_path.to_string(), reference));
                 }
             }
         }
@@ -5489,6 +5485,42 @@ mod test_delete_stale_mft_paths {
         assert!(database.get_file_by_path(r"D:\same_ref.txt").unwrap().is_some());
         assert!(database.get_file_by_path(r"C:\keep.txt").unwrap().is_some());
         assert!(database.get_file_by_path(r"C:\noref.txt").unwrap().is_some());
+    }
+
+    #[test]
+    fn keeps_every_scanned_name_of_a_hard_linked_file() {
+        for indexes_dropped in [false, true] {
+            let mut database = Database::open_in_memory().unwrap();
+            let volume_id = database
+                .upsert_volume(&IndexedVolume::new("NTFS-C".into(), "C:".into(), VolumeType::Ntfs))
+                .unwrap();
+            let entry = |name: &str| {
+                let mut entry = FileEntry::new(volume_id, name.to_string(), format!(r"C:\{name}"), false);
+                entry.mft_reference = Some(100);
+                entry
+            };
+            let scanned = [entry("first.txt"), entry("second.txt")];
+            database.insert_files_batch(&scanned).unwrap();
+            database.insert_files_batch(&[entry("stale.txt")]).unwrap();
+            if indexes_dropped {
+                database.drop_secondary_file_indexes().unwrap();
+            }
+
+            let removed = database.delete_stale_mft_paths(volume_id, &scanned).unwrap();
+
+            let paths: Vec<String> = database
+                .get_all_files()
+                .unwrap()
+                .into_iter()
+                .map(|file| file.full_path)
+                .collect();
+            assert_eq!(
+                paths,
+                [r"C:\first.txt", r"C:\second.txt"],
+                "indexes dropped: {indexes_dropped}"
+            );
+            assert_eq!(removed, 1, "indexes dropped: {indexes_dropped}");
+        }
     }
 }
 
