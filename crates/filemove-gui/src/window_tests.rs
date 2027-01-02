@@ -28,8 +28,8 @@ use gpui_kit::{
 use crate::closing::QUIT_KEYS;
 use crate::control_ids::{
     ANSWER_OVERWRITE, ANSWER_SKIP, APPLY_TO_ALL, COPY_PROBLEMS, COPY_SELECTION, DRIVE_TYPE, EMPTY_HINT, FILES, HANDLE,
-    JOB_ROW, MAX_JOBS, MOVE_SELECTION, NEVER_ASK, ONLY_PROBLEMS, PAUSE, QUIT_NOW, REMOVE, REMOVE_FILE, RESUME, RETRY,
-    SETTINGS, STOP, UNATTENDED, VERIFICATION, VERIFY, WHOLE_TEXT, file_cell, limit_control, of_job,
+    JOB_ROW, MAIN_MENU, MAX_JOBS, MOVE_SELECTION, NEVER_ASK, ONLY_PROBLEMS, PAUSE, QUIT_NOW, REMOVE, REMOVE_FILE,
+    RESUME, RETRY, SETTINGS, STOP, UNATTENDED, VERIFICATION, VERIFY, WHOLE_TEXT, file_cell, limit_control, of_job,
 };
 #[cfg(windows)]
 use crate::control_ids::{BYPASS_KEY, EXPLORER};
@@ -182,6 +182,61 @@ async fn waiting_jobs_are_moved_and_started_with_the_keyboard(cx: &mut TestAppCo
     fixture.wait_for_state(cx, second, JobState::Running).await;
     gate.open();
     fixture.wait_for_state(cx, fourth, JobState::Finished).await;
+}
+
+/// The states of the jobs from the first to the last.
+fn states(fixture: &Fixture) -> Vec<JobState> {
+    fixture.queue.jobs().iter().map(|job| job.state).collect()
+}
+
+#[gpui_kit::test]
+async fn all_jobs_are_paused_and_continued(cx: &mut TestAppContext) {
+    let (fixture, gate) = Fixture::with_one_job_at_a_time(cx);
+    let [first, _, third, fourth] = queue_of_four(&fixture, cx).await;
+    fixture.drive(cx, |window, cx| window.click(of_job(STOP, third), cx));
+    fixture.wait_for_state(cx, third, JobState::Cancelled).await;
+
+    fixture.choose(cx, MAIN_MENU, "Pause all");
+    assert_eq!(
+        states(&fixture),
+        [
+            JobState::Paused,
+            JobState::Paused,
+            JobState::Cancelled,
+            JobState::Paused
+        ]
+    );
+    // No waiting job took the place of the paused one.
+    assert_eq!(fixture.queue.file_count(fourth).unwrap(), 0);
+
+    fixture.choose(cx, MAIN_MENU, "Continue all");
+    assert!(
+        states(&fixture)
+            .iter()
+            .all(|state| matches!(state, JobState::Running | JobState::Waiting))
+    );
+    gate.open();
+    for id in [first, third, fourth] {
+        fixture.wait_for_state(cx, id, JobState::Finished).await;
+    }
+}
+
+#[gpui_kit::test]
+async fn only_finished_jobs_are_removed_together(cx: &mut TestAppContext) {
+    let (fixture, gate) = Fixture::with_one_job_at_a_time(cx);
+    let [first, second, third, fourth] = queue_of_four(&fixture, cx).await;
+    for (id, state) in [(second, JobState::Cancelled), (fourth, JobState::Paused)] {
+        let control = if state == JobState::Paused { PAUSE } else { STOP };
+        fixture.drive(cx, |window, cx| window.click(of_job(control, id), cx));
+        fixture.wait_for_state(cx, id, state).await;
+    }
+    gate.open();
+    for id in [first, third] {
+        fixture.wait_for_state(cx, id, JobState::Finished).await;
+    }
+    fixture.choose(cx, MAIN_MENU, "Remove finished");
+    assert_eq!(order(&fixture), [second.0, fourth.0]);
+    assert_eq!(states(&fixture), [JobState::Cancelled, JobState::Paused]);
 }
 
 #[gpui_kit::test]

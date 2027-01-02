@@ -11,6 +11,7 @@ See the root `AGENTS.md` for the general workspace rules, and `/update-gpui-kit`
 - `launch.rs` - What the arguments of a launch ask for, and handing it to the process that owns the queue
 - `selection.rs` - Files chosen in Explorer, dropped, or pasted that wait for their target
 - `overall.rs` - The progress of all jobs together, for the title bar and the taskbar button
+- `all_jobs.rs` - The menu of the window with the commands for all jobs
 - `attention.rs` - Deciding when a job needs the user, without any drawing
 - `taskbar.rs` - The progress on the taskbar button and its flashing, which only Windows has
 - `job_row.rs` - What a row of the job list shows, with its formatters and speed history, without any drawing

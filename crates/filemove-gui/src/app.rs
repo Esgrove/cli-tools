@@ -16,8 +16,9 @@ use gpui_kit::{
     Render, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, TestSupportExt as _, Window, div,
 };
 
+use crate::all_jobs::MainMenu;
 use crate::attention::Attention;
-use crate::closing::{OpenSettings, Quit, WindowActions};
+use crate::closing::WindowActions;
 use crate::control_ids::{EMPTY_HINT, MAIN_MENU, SETTINGS};
 use crate::file_table::FileTable;
 use crate::job_row::{JobRow, update_rows};
@@ -196,6 +197,7 @@ impl AppView {
 
     /// The line at the bottom with the latest problem and the settings.
     fn render_bar(&self, cx: &Context<Self>) -> Div {
+        let (entries, view) = (MainMenu::new(&self.rows), cx.weak_entity());
         div()
             .flex()
             .flex_none()
@@ -228,11 +230,7 @@ impl AppView {
                     .accessibility_label("Menu")
                     .ghost()
                     .small()
-                    .dropdown_menu_with_anchor(Anchor::BottomRight, |menu, _, _| {
-                        menu.menu("Settings", Box::new(OpenSettings))
-                            .separator()
-                            .menu("Quit", Box::new(Quit))
-                    }),
+                    .dropdown_menu_with_anchor(Anchor::BottomRight, move |menu, _, _| entries.fill(menu, &view)),
             )
     }
 

@@ -8,6 +8,7 @@
 // The Action derive generates `gpui::` paths, which resolve through the kit under this name.
 extern crate gpui_kit as gpui;
 
+mod all_jobs;
 mod app;
 mod attention;
 mod closing;

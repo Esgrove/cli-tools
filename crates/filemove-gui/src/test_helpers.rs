@@ -20,9 +20,10 @@ use cli_tools_filemove::{
     IndexSync, JobId, JobLocks, JobQueue, JobSnapshot, JobState, JobStatus, Operation, QueueSetup, SystemBackend,
     TransferBackend, TransferJob, TransferOptions, WindowRequest,
 };
-use gpui_kit::test::{TestAppContextExt as _, TestWindowExt as _};
+use gpui_kit::test::{TestAppContextExt as _, TestEventExt as _, TestQueryExt as _, TestWindowExt as _};
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext as _, Entity, TestAppContext, VisualTestContext, Window, WindowOptions,
+    AnyWindowHandle, App, AppContext as _, ElementId, Entity, MouseButton, TestAppContext, VisualTestContext, Window,
+    WindowOptions,
 };
 
 use crate::app::AppView;
@@ -163,6 +164,23 @@ impl Fixture {
             .unwrap();
         cx.run_until_parked();
         result
+    }
+
+    /// Open a menu and choose the entry with this label.
+    pub fn choose(&self, cx: &mut TestAppContext, menu: impl Into<ElementId>, label: &str) {
+        self.drive(cx, |window, cx| window.click(menu, cx));
+        self.choose_entry(cx, label);
+    }
+
+    /// Choose the entry with this label in the open menu.
+    pub fn choose_entry(&self, cx: &mut TestAppContext, label: &str) {
+        self.drive(cx, |window, cx| {
+            window.render_frame(cx);
+            let position = window.find_by_label(label).bounds().center();
+            window.pointer_move(position, None, cx);
+            window.pointer_down(position, MouseButton::Left, cx);
+            window.pointer_up(position, MouseButton::Left, cx);
+        });
     }
 
     /// Click the close button of the window.

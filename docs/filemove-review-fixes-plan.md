@@ -258,7 +258,7 @@ Update `crates/filemove-gui/README.md` in the task that changes keys or adds a w
   Decide what to flash for from `OverallProgress` or the rows in a function without a window, and unit test that:
   one flash per new question or failure, and none for a state that was already shown.
 
-- [ ] **4.6** `filemove-gui: add commands for all jobs`
+- [x] **4.6** `filemove-gui: add commands for all jobs`
 
   The main menu holds only Settings and Quit.
   Add "Pause all", "Continue all", and "Remove finished",
