@@ -1,5 +1,6 @@
 //! The main window: the state behind the job list.
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -40,8 +41,8 @@ pub struct AppView {
     pub(crate) rows: Vec<JobRow>,
     /// The open file list.
     pub(crate) file_table: Option<FileTable>,
-    /// Whether the answer to a question counts for all files of its job.
-    pub(crate) apply_to_all: bool,
+    /// The jobs whose open question is answered for all of their files.
+    pub(crate) apply_to_all: HashSet<JobId>,
     /// The settings window, which may be closed by now.
     pub(crate) settings_window: Option<AnyWindowHandle>,
     /// The taskbar button of the window.
@@ -76,7 +77,7 @@ impl AppView {
             is_finishing: false,
             rows: Vec::new(),
             file_table: None,
-            apply_to_all: false,
+            apply_to_all: HashSet::new(),
             settings_window: None,
             taskbar: TaskbarButton::new(window),
             error: None,
@@ -152,6 +153,7 @@ impl AppView {
         }
         self.updated = update.time;
         update_rows(&mut self.rows, update.jobs, update.time);
+        self.forget_answered();
         self.follow_files(cx);
         cx.notify();
     }

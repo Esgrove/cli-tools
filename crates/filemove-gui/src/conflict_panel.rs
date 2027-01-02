@@ -19,6 +19,13 @@ const ANSWERS: [(&str, &str, ConflictPolicy); 4] = [
 ];
 
 impl AppView {
+    /// Forget the choices for jobs whose question is gone.
+    pub(crate) fn forget_answered(&mut self) {
+        let rows = &self.rows;
+        self.apply_to_all
+            .retain(|id| rows.iter().any(|row| row.id() == *id && row.status.conflict.is_some()));
+    }
+
     /// The two files, the answers, and whether an answer counts for the whole job.
     pub(crate) fn render_conflict(&self, id: JobId, conflict: &Conflict, cx: &Context<Self>) -> Div {
         let muted = cx.theme().muted_foreground;
@@ -32,7 +39,8 @@ impl AppView {
             button.on_click(cx.listener(move |view, _, _, cx| {
                 let answer = ConflictAnswer {
                     policy,
-                    apply_to_all: view.apply_to_all,
+                    // The next question of the job starts without it.
+                    apply_to_all: view.apply_to_all.remove(&id),
                 };
                 view.run_command(id, JobCommand::Answer(source.clone(), answer), cx);
             }))
@@ -55,9 +63,13 @@ impl AppView {
                 div().flex().items_center().gap_2().children(buttons).child(
                     Checkbox::new(of_job(APPLY_TO_ALL, id))
                         .label("Do this for all files of the job")
-                        .checked(self.apply_to_all)
-                        .on_change(cx.listener(|view, is_on: &bool, _, cx| {
-                            view.apply_to_all = *is_on;
+                        .checked(self.apply_to_all.contains(&id))
+                        .on_change(cx.listener(move |view, is_on: &bool, _, cx| {
+                            if *is_on {
+                                view.apply_to_all.insert(id);
+                            } else {
+                                view.apply_to_all.remove(&id);
+                            }
                             cx.notify();
                         })),
                 ),

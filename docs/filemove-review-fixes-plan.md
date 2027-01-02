@@ -200,7 +200,7 @@ Update `crates/filemove-gui/README.md` in the task that changes keys or adds a w
 
 #### First: what can mislead
 
-- [ ] **4.1** `filemove-gui: ask about all files for one question only`
+- [x] **4.1** `filemove-gui: ask about all files for one question only`
 
   `AppView::apply_to_all` is one flag for the whole window and is never reset
   (`conflict_panel.rs` lines 33 to 36 and 58 to 62).

@@ -10,7 +10,7 @@ use std::rc::Rc;
 
 use cli_tools_common::load_user_config_section_at;
 use cli_tools_filemove::config::{CONFIG_SECTION, CloseButton, FilemoveConfig};
-use cli_tools_filemove::{DriveType, JobId, JobState, VerifyMode, WaitReason, WindowRequest};
+use cli_tools_filemove::{DriveType, JobCommand, JobId, JobState, VerifyMode, WaitReason, WindowRequest};
 #[cfg(windows)]
 use cli_tools_filemove::{config::BypassKey, explorer::ExplorerScope, test_support::TemporaryExplorer};
 use gpui_kit::component::WindowExt as _;
@@ -194,6 +194,50 @@ async fn an_answer_for_all_files_is_asked_for_once(cx: &mut TestAppContext) {
     fixture.drive(cx, |window, _| {
         assert!(window.try_find(of_job(ANSWER_SKIP, id)).is_none());
     });
+}
+
+#[gpui_kit::test]
+async fn an_answer_for_all_files_counts_for_its_own_job(cx: &mut TestAppContext) {
+    let fixture = Fixture::new(cx);
+    for name in ["one.txt", "two.txt", "three.txt", "four.txt"] {
+        fixture.tree.file_with(&format!("to/{name}"), "existing");
+    }
+    let first = fixture.copy(&["one.txt", "two.txt"]);
+    let second = fixture.copy(&["three.txt", "four.txt"]);
+    // The drive may allow only one job at a time.
+    fixture.queue.command(second, JobCommand::Start).unwrap();
+    fixture
+        .wait_for(cx, move |window, _| {
+            [first, second]
+                .iter()
+                .all(|id| window.try_find(of_job(ANSWER_OVERWRITE, *id)).is_some())
+        })
+        .await;
+    fixture.drive(cx, |window, cx| {
+        window.click(of_job(APPLY_TO_ALL, first), cx);
+        assert_eq!(window.find(of_job(APPLY_TO_ALL, first)).checked(), Some(true));
+        assert_eq!(window.find(of_job(APPLY_TO_ALL, second)).checked(), Some(false));
+        window.click(of_job(ANSWER_OVERWRITE, first), cx);
+    });
+    fixture.wait_for_state(cx, first, JobState::Finished).await;
+
+    let answered = fixture.job(second).conflict.unwrap().source.path;
+    fixture.drive(cx, |window, cx| {
+        assert_eq!(window.find(of_job(APPLY_TO_ALL, second)).checked(), Some(false));
+        window.click(of_job(ANSWER_OVERWRITE, second), cx);
+    });
+    // The other file of the job gets a question of its own.
+    let view = fixture.view.clone();
+    fixture
+        .wait_for(cx, move |_, cx| {
+            let rows = &view.read(cx).rows;
+            let conflict = rows.iter().find_map(|row| row.status.conflict.as_ref());
+            conflict.is_some_and(|conflict| conflict.source.path != answered)
+        })
+        .await;
+    fixture.drive(cx, |window, cx| window.click(of_job(ANSWER_SKIP, second), cx));
+    fixture.wait_for_state(cx, second, JobState::Finished).await;
+    assert_eq!(fixture.job(second).progress.files_skipped, 1);
 }
 
 #[gpui_kit::test]
