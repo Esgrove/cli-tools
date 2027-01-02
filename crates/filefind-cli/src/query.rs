@@ -7,6 +7,7 @@
 
 use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
 use std::path::PathBuf;
 
 use anyhow::{Result, bail};
@@ -22,7 +23,7 @@ use filefind_common::{
 use crate::config::CliConfig;
 
 /// Environment variable overriding the IPC socket or named pipe path.
-const IPC_PATH_ENV: &str = "FILEFIND_IPC_PATH";
+pub const IPC_PATH_ENV: &str = "FILEFIND_IPC_PATH";
 
 /// Dispatches read queries to the live `filefindd` daemon over IPC,
 /// falling back transparently to direct `filefind.redb` reads when the daemon is unavailable.
@@ -46,12 +47,12 @@ impl QueryBackend<'static> {
     /// Create a query backend configured from `user_config` and `cli_config`.
     ///
     /// Uses IPC first during normal execution or whenever `FILEFIND_IPC_PATH` is explicitly set.
-    /// Skips IPC when `FILEFIND_DB` or `FILEFIND_CONFIG` isolates the run without an explicit IPC endpoint.
+    /// Skips IPC when `FILEFIND_DB` or `FILEFIND_CONFIG` isolates the run without an explicit IPC endpoint,
+    /// and an empty `FILEFIND_IPC_PATH` names none.
     #[must_use]
     pub fn from_config(user_config: UserConfig, cli_config: &CliConfig) -> Self {
-        let should_try_ipc = std::env::var_os(IPC_PATH_ENV).is_some()
-            || (std::env::var_os(DATABASE_PATH_ENV).is_none() && std::env::var_os(CONFIG_PATH_ENV).is_none());
-        let ipc_client = should_try_ipc.then(|| IpcClient::with_timeout(IPC_QUERY_TIMEOUT));
+        let ipc_client =
+            uses_daemon(|variable| std::env::var_os(variable)).then(|| IpcClient::with_timeout(IPC_QUERY_TIMEOUT));
 
         Self {
             ipc_client,
@@ -281,6 +282,15 @@ impl QueryBackend<'_> {
         let database = Database::open(&self.database_path)?;
         Ok(self.database.get_or_init(|| database))
     }
+}
+
+/// Return whether this run asks the daemon, given a lookup of the environment variables.
+///
+/// A run that names its own database or config reaches only a daemon that it names as well,
+/// since the default one holds the index of the user.
+pub fn uses_daemon(variable: impl Fn(&str) -> Option<OsString>) -> bool {
+    variable(IPC_PATH_ENV).is_some_and(|path| !path.is_empty())
+        || (variable(DATABASE_PATH_ENV).is_none() && variable(CONFIG_PATH_ENV).is_none())
 }
 
 /// Check whether a path matches any of the requested drive filters.
@@ -733,5 +743,28 @@ mod test_duplicates_on_a_mapped_share {
             assert_eq!(find(drives), [r"X:\movie.mkv", r"X:\movie.mp4"], "{drives:?}");
         }
         assert_eq!(find(&["C"]), Vec::<String>::new());
+    }
+}
+
+#[cfg(test)]
+mod test_uses_daemon {
+    use super::*;
+
+    #[test]
+    fn isolated_run_asks_only_the_daemon_that_it_names() {
+        for (ipc_path, database_path, expected) in [
+            (None, None, true),
+            (Some(""), None, true),
+            (Some("pipe"), Some("index.redb"), true),
+            (None, Some("index.redb"), false),
+            (Some(""), Some("index.redb"), false),
+        ] {
+            let uses_daemon = uses_daemon(|variable| match variable {
+                IPC_PATH_ENV => ipc_path.map(OsString::from),
+                DATABASE_PATH_ENV => database_path.map(OsString::from),
+                _ => None,
+            });
+            assert_eq!(uses_daemon, expected, "{ipc_path:?} {database_path:?}");
+        }
     }
 }

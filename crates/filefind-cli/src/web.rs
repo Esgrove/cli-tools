@@ -9,16 +9,13 @@ use std::sync::Arc;
 use anyhow::{Context, Result, bail};
 use cli_tools_common::{open_url, print_cyan, print_green, print_yellow};
 use filefind_common::config::{UserConfig, WebConfig};
-use filefind_common::{
-    CONFIG_PATH_ENV, DATABASE_PATH_ENV, IPC_QUERY_TIMEOUT, IndexScope, IpcClient, database_identity,
-};
+use filefind_common::{IPC_QUERY_TIMEOUT, IndexScope, IpcClient, database_identity};
 use filefind_web::{
     InProcessSource, IpcSource, ReuseDecision, WebDataSource, WebServerOptions, evaluate_server_reuse,
     format_host_port_url, probe_existing_server, run_web_server, shutdown_signal,
 };
 
-/// Environment variable overriding the IPC socket or named pipe path.
-const IPC_PATH_ENV: &str = "FILEFIND_IPC_PATH";
+use crate::query::{IPC_PATH_ENV, uses_daemon};
 
 /// CLI overrides for the `filefind web` subcommand.
 #[derive(Debug, Clone)]
@@ -118,9 +115,7 @@ fn is_live_daemon_reachable() -> bool {
     let custom_ipc_path = std::env::var_os(IPC_PATH_ENV)
         .filter(|value| !value.is_empty())
         .map(PathBuf::from);
-    let should_try_ipc = custom_ipc_path.is_some()
-        || (std::env::var_os(DATABASE_PATH_ENV).is_none() && std::env::var_os(CONFIG_PATH_ENV).is_none());
-    if !should_try_ipc {
+    if !uses_daemon(|variable| std::env::var_os(variable)) {
         return false;
     }
 

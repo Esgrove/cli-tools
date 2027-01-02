@@ -850,7 +850,7 @@ The rollback cannot be interrupted, and the only copy of the file is on the othe
   Fix: a helper in `cli_tools_common` that returns the text borrowed when it has no control characters,
   used by the result display of `filefind`.
 
-- [ ] **10.8** `filefind-cli: treat an empty FILEFIND_IPC_PATH as unset` (not verified)
+- [x] **10.8** `filefind-cli: treat an empty FILEFIND_IPC_PATH as unset` (not verified)
 
   `query.rs` (line 49) tests `var_os(...).is_some()`, while `web.rs` ignores an empty value.
   Read `cli_tools_common::ipc` first.
