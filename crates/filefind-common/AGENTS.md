@@ -79,6 +79,7 @@ The other filefind crates have their own `AGENTS.md`:
   Directories are ordinary entries with `is_directory` set.
 - Volume serial numbers identify drives, so a reconnected drive keeps its entries.
   A volume that is indexed by walking a directory has its path as the serial number, behind `path:`.
+  The path of a directory whose content is stored elsewhere, as behind a junction, is behind `link:` instead.
 - `upsert_volume()` retires what an online volume replaces in the same transaction.
   A volume with another serial number at the same mount point goes offline and keeps its entries.
   The walk volumes of a drive are removed with their entries once the drive has a volume with its real serial number.

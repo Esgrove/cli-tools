@@ -6104,3 +6104,26 @@ mod test_retired_volumes {
         );
     }
 }
+
+#[cfg(test)]
+mod test_linked_volume {
+    use super::*;
+
+    #[test]
+    fn volume_of_the_drive_keeps_a_linked_volume_and_its_entries() {
+        let database = Database::open_in_memory().unwrap();
+        let linked = database.upsert_volume(&IndexedVolume::new_linked("E:\\Link")).unwrap();
+        let path = "E:\\Link\\movie.mkv".to_string();
+        database
+            .insert_file(&FileEntry::new(linked, "movie.mkv".into(), path.clone(), false))
+            .unwrap();
+
+        database
+            .upsert_volume(&IndexedVolume::new("REAL".into(), "E:".into(), VolumeType::Ntfs))
+            .unwrap();
+
+        let kept = database.get_volume_by_serial("link:E:\\Link").unwrap().unwrap();
+        assert!(kept.is_online);
+        assert_eq!(database.get_file_by_path(&path).unwrap().unwrap().volume_id, linked);
+    }
+}

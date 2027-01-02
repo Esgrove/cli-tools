@@ -27,7 +27,9 @@ use crate::mft::{detect_ntfs_volumes, has_ntfs_volume, read_volume_info};
 use crate::path_cache::{DirectoryCacheKey, DirectoryPathCache};
 use crate::pruner::prune_missing_entries;
 use crate::scan_schedule::{ScanConditions, ScanReason, ScanSchedule};
-use crate::scanner::{is_path_accessible, run_configured_scan, run_scan_of_roots};
+use crate::scanner::{
+    is_linked_directory, is_path_accessible, resolve_directory, run_configured_scan, run_scan_of_roots,
+};
 use crate::usn::{UsnChange, UsnMonitor};
 use crate::watcher::FileWatcher;
 
@@ -1007,7 +1009,12 @@ impl Daemon {
             .into_iter()
             .filter(|drive| detected_ntfs.contains(drive))
             .collect();
-        paths_without_journal_for(&self.config.daemon.paths, detected_ntfs, &journal_drives)
+        paths_without_journal_for(
+            &self.config.daemon.paths,
+            detected_ntfs,
+            &journal_drives,
+            resolve_directory,
+        )
     }
 
     /// The configured or auto-detected paths that no running USN monitor covers.
@@ -1025,7 +1032,12 @@ impl Daemon {
             .chain(&self.failed_usn_drives)
             .copied()
             .collect();
-        paths_without_journal_for(&self.config.daemon.paths, detected_ntfs, &monitored_drives)
+        paths_without_journal_for(
+            &self.config.daemon.paths,
+            detected_ntfs,
+            &monitored_drives,
+            resolve_directory,
+        )
     }
 
     /// Process any pending file changes from healthy monitors, and return whether watcher changes were lost.
@@ -2218,7 +2230,15 @@ fn configured_drives_for_paths(paths: &[String], detected_ntfs: &[char]) -> Vec<
 /// Return paths outside `journal_drives` that need the file watcher instead of a USN journal.
 ///
 /// When `paths` is empty, any drive in `detected_ntfs` without an active journal monitor falls back to the watcher.
-fn paths_without_journal_for(paths: &[String], detected_ntfs: &[char], journal_drives: &[char]) -> Vec<PathBuf> {
+///
+/// The journal of a drive names the content of a linked directory by another path, so such a path is included,
+/// with `resolve` as for [`is_linked_directory`].
+fn paths_without_journal_for(
+    paths: &[String],
+    detected_ntfs: &[char],
+    journal_drives: &[char],
+    resolve: impl Fn(&Path) -> std::io::Result<PathBuf>,
+) -> Vec<PathBuf> {
     if paths.is_empty() {
         return configured_drives_for_paths(paths, detected_ntfs)
             .into_iter()
@@ -2233,7 +2253,9 @@ fn paths_without_journal_for(paths: &[String], detected_ntfs: &[char], journal_d
             if path_str.is_empty() {
                 return None;
             }
-            if extract_drive_letter_from_str(path_str).is_some_and(|drive| journal_drives.contains(&drive)) {
+            if extract_drive_letter_from_str(path_str).is_some_and(|drive| journal_drives.contains(&drive))
+                && !is_linked_directory(Path::new(path_str), &resolve)
+            {
                 return None;
             }
             Some(PathBuf::from(path_str))
@@ -7011,5 +7033,27 @@ mod test_rename_chains_in_one_window {
 
         assert_eq!(names_after(&["a"], &chain, false), ["c"]);
         assert_eq!(names_after(&["a"], &chain, true), ["c", "c/in a"]);
+    }
+}
+
+#[cfg(all(test, windows))]
+mod test_linked_roots {
+    use super::*;
+
+    #[test]
+    fn linked_root_is_watched_on_a_drive_with_a_journal() {
+        let paths = [r"Q:\Link".to_string(), r"Q:\Media".to_string()];
+        let resolve = |path: &Path| {
+            let is_link = path == Path::new(r"Q:\Link");
+            Ok(if is_link {
+                r"R:\Target".into()
+            } else {
+                path.to_path_buf()
+            })
+        };
+
+        let watched = paths_without_journal_for(&paths, &['Q'], &['Q'], resolve);
+
+        assert_eq!(watched, [PathBuf::from(r"Q:\Link")]);
     }
 }

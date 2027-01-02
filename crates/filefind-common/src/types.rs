@@ -10,6 +10,10 @@ use serde::{Deserialize, Serialize};
 /// Start of the serial number of a volume that is indexed by walking a directory.
 const WALK_SERIAL_PREFIX: &str = "path:";
 
+/// Start of the serial number of a volume
+/// that was indexed by walking a directory whose content is stored under another path, as behind a junction.
+const LINK_SERIAL_PREFIX: &str = "link:";
+
 /// Information about an indexed volume/drive.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IndexedVolume {
@@ -169,7 +173,21 @@ impl IndexedVolume {
         )
     }
 
-    /// Whether this volume was indexed by walking a directory, so its serial number is only a path.
+    /// Create the volume of a directory whose content is stored under another path, as behind a junction.
+    ///
+    /// The drive of `mount_point` does not list that content under `mount_point`,
+    /// so the volume of the drive never replaces this one, as it does a walked volume.
+    /// Its serial number is the path behind `link:`.
+    #[must_use]
+    pub fn new_linked(mount_point: &str) -> Self {
+        Self::new(
+            format!("{LINK_SERIAL_PREFIX}{mount_point}"),
+            mount_point.to_string(),
+            VolumeType::Local,
+        )
+    }
+
+    /// Whether this volume was created by [`Self::new_walked`], so the volume of its drive replaces it.
     #[must_use]
     pub fn is_walked(&self) -> bool {
         self.serial_number.starts_with(WALK_SERIAL_PREFIX)

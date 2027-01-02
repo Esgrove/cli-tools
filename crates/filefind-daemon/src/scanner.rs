@@ -20,7 +20,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use cli_tools_common::format_number;
+use cli_tools_common::{format_number, without_verbatim_prefix};
 use filefind_common::IndexScope;
 use filefind_common::scope::is_path_within_root;
 use filefind_common::types::{IndexedVolume, VolumeType};
@@ -75,8 +75,8 @@ struct CategorizedPaths {
     mapped_network_drives: Vec<PathBuf>,
     /// UNC network paths, scanned with directory walking.
     unc_paths: Vec<PathBuf>,
-    /// Local directories without a drive letter (Unix paths).
-    /// Scanned with directory walking since MFT requires a drive letter.
+    /// Local directories that the MFT of their drive does not list under their own path.
+    /// They have no drive letter (Unix paths), or are linked as told by [`is_linked_directory`].
     plain_directories: Vec<PathBuf>,
     /// Configured paths that could not be accessed during categorization.
     inaccessible_paths: Vec<String>,
@@ -294,13 +294,15 @@ pub async fn scan_single_path(database: &mut Database, scan_path: &Path, config:
         }
         PathType::LocalDirectory => {
             // Use MFT scanner with path filter for local directories.
-            // Paths without a drive letter (Unix) use directory walking instead.
-            if let Some(drive_letter) = extract_drive_letter(scan_path) {
+            // Paths without a drive letter (Unix) and linked directories use directory walking instead.
+            if let Some(drive_letter) = extract_drive_letter(scan_path)
+                && !is_linked_directory(scan_path, resolve_directory)
+            {
                 let path_filter = scan_path.to_string_lossy().into_owned();
                 debug!("Using MFT scanner with path filter: {}", path_filter);
                 try_mft_with_fallback(database, drive_letter, &[path_filter], scan_path, &scope, clean_scan).await?
             } else {
-                debug!("Using directory scanner for local directory without drive letter");
+                debug!("Using directory scanner for local directory that the MFT does not list");
                 scan_directory_to_db_with_scope(database, scan_path, &scope, clean_scan).await?
             }
         }
@@ -486,6 +488,25 @@ pub fn is_path_accessible(path: &Path) -> bool {
     }
 
     false
+}
+
+/// Whether the local directory `path` on a drive is reached through a junction, a symbolic link, a mount point,
+/// or a short name, so the MFT of the drive lists its content under another path or not at all.
+///
+/// `resolve` returns the path that the content is stored under.
+/// A directory that cannot be resolved counts as a plain one.
+pub fn is_linked_directory(path: &Path, resolve: impl Fn(&Path) -> std::io::Result<PathBuf>) -> bool {
+    // Equal for every spelling of the same names.
+    let folded = |path: &Path| PathBuf::from(path.to_string_lossy().replace('/', "\\").to_lowercase());
+
+    extract_drive_letter(path).is_some()
+        && classify_path(path) == PathType::LocalDirectory
+        && resolve(path).is_ok_and(|resolved| folded(&without_verbatim_prefix(&resolved)) != folded(path))
+}
+
+/// The path that the content of a directory is stored under.
+pub fn resolve_directory(path: &Path) -> std::io::Result<PathBuf> {
+    std::fs::canonicalize(path)
 }
 
 /// Scan all configured paths or auto-detected NTFS volumes and report unavailable roots separately from task failures.
@@ -980,6 +1001,9 @@ fn is_drive_letter_path(path: &Path) -> bool {
 
 /// Create volume info for a directory-based scan.
 fn create_directory_volume_info(path: &Path) -> IndexedVolume {
+    if is_linked_directory(path, resolve_directory) {
+        return IndexedVolume::new_linked(&path.to_string_lossy());
+    }
     let volume_type = if is_network_path(path) {
         VolumeType::Network
     } else {
@@ -990,11 +1014,16 @@ fn create_directory_volume_info(path: &Path) -> IndexedVolume {
 
 /// Categorize paths by type for scanning.
 fn categorize_paths(paths_to_scan: Vec<String>) -> CategorizedPaths {
-    categorize_paths_with(paths_to_scan, is_path_accessible)
+    categorize_paths_with(paths_to_scan, is_path_accessible, resolve_directory)
 }
 
-/// Categorize paths by type using a caller-supplied accessibility check.
-fn categorize_paths_with(paths_to_scan: Vec<String>, is_accessible: impl Fn(&Path) -> bool) -> CategorizedPaths {
+/// Categorize paths by type using a caller-supplied accessibility check,
+/// and `resolve` to find the linked directories.
+fn categorize_paths_with(
+    paths_to_scan: Vec<String>,
+    is_accessible: impl Fn(&Path) -> bool,
+    resolve: impl Fn(&Path) -> std::io::Result<PathBuf>,
+) -> CategorizedPaths {
     let mut ntfs_drive_roots: Vec<char> = Vec::new();
     let mut local_paths_by_drive: HashMap<char, Vec<String>> = HashMap::new();
     let mut mapped_network_drives: Vec<PathBuf> = Vec::new();
@@ -1020,10 +1049,12 @@ fn categorize_paths_with(paths_to_scan: Vec<String>, is_accessible: impl Fn(&Pat
                 }
             }
             PathType::LocalDirectory => {
-                if let Some(drive_letter) = extract_drive_letter(&scan_path) {
+                if let Some(drive_letter) = extract_drive_letter(&scan_path)
+                    && !is_linked_directory(&scan_path, &resolve)
+                {
                     local_paths_by_drive.entry(drive_letter).or_default().push(path_str);
                 } else {
-                    // No drive letter (Unix path): scan with directory walking
+                    // No drive letter (Unix path) or a linked directory: scan with directory walking
                     plain_directories.push(scan_path);
                 }
             }
@@ -4047,6 +4078,7 @@ mod test_drive_root_fallback {
         let categorized = categorize_paths_with(
             vec!["e:".to_string(), "E:\\".to_string(), "E:\\Photos".to_string()],
             |_| true,
+            |path| Ok(path.to_path_buf()),
         );
         assert_eq!(categorized.ntfs_drive_roots, vec!['E']);
         assert!(categorized.local_paths_by_drive.is_empty());
@@ -4209,5 +4241,77 @@ mod test_chosen_roots {
         );
         let error = roots_outside(&config, &["G:\\Data\\Sub".into()]).unwrap_err();
         assert_eq!(error.to_string(), "G:\\Data\\Sub is not a configured path");
+    }
+}
+
+#[cfg(test)]
+mod test_linked_directories {
+    use super::*;
+
+    /// A resolver for a drive on which "Q:\\Link" is a junction to "R:\\Media".
+    #[expect(clippy::unnecessary_wraps, reason = "the signature of a resolver")]
+    fn resolve(path: &Path) -> std::io::Result<PathBuf> {
+        let path = path.to_string_lossy().replace('/', r"\");
+        Ok(PathBuf::from(format!(r"\\?\{}", path.replace(r"Q:\Link", r"R:\Media"))))
+    }
+
+    #[test]
+    fn directory_that_resolves_to_another_path_is_linked() {
+        assert!(is_linked_directory(Path::new(r"Q:\Link"), resolve));
+        assert!(is_linked_directory(Path::new(r"Q:\Link\Shows"), resolve));
+        assert!(!is_linked_directory(Path::new("/srv/media"), |_| Ok(
+            "/mnt/media".into()
+        )));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn other_spellings_of_the_same_path_are_not_linked() {
+        for path in [r"Q:\Media", r"Q:\Media\", "Q:/Media/Shows"] {
+            assert!(!is_linked_directory(Path::new(path), resolve), "{path}");
+        }
+        let stored_spelling = |_: &Path| Ok(PathBuf::from(r"\\?\Q:\Media"));
+        assert!(!is_linked_directory(Path::new(r"q:\MEDIA"), stored_spelling));
+        let missing = |_: &Path| Err(std::io::ErrorKind::NotFound.into());
+        assert!(!is_linked_directory(Path::new(r"Q:\Link"), missing));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn linked_directory_is_walked_and_a_plain_one_keeps_the_mft_scan() {
+        let paths = vec![r"Q:\Link".to_string(), r"Q:\Media".to_string()];
+
+        let categorized = categorize_paths_with(paths, |_| true, resolve);
+
+        assert_eq!(categorized.plain_directories, [PathBuf::from(r"Q:\Link")]);
+        assert_eq!(
+            categorized.local_paths_by_drive,
+            HashMap::from([('Q', vec![r"Q:\Media".to_string()])])
+        );
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn junction_root_is_indexed_under_its_own_path() {
+        use cli_tools_common::test_support::{TempTree, create_junction};
+
+        let tree = TempTree::new();
+        tree.file_with("real/shows/episode.mkv", "video");
+        let link = tree.join("link");
+        create_junction(&tree.join("real"), &link);
+        let root = link.to_string_lossy().into_owned();
+        let mut config = Config::default();
+        config.daemon.paths = vec![root.clone()];
+        let mut database = Database::open_in_memory().unwrap();
+
+        let outcome = scan_configured_paths_outcome(&mut database, &config, None)
+            .await
+            .unwrap();
+
+        assert!(!outcome.has_failures(), "{outcome:?}");
+        let episode = link.join("shows").join("episode.mkv");
+        let entry = database.get_file_by_path(&episode.to_string_lossy()).unwrap().unwrap();
+        let volume = database.get_volume_by_serial(&format!("link:{root}")).unwrap().unwrap();
+        assert_eq!(Some(entry.volume_id), volume.id);
     }
 }

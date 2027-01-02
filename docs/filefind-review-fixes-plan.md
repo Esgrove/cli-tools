@@ -480,7 +480,7 @@ The MFT filter in `mft.rs` (lines 436 to 444 and 856 to 863) compares text again
 that are resolved through parent references, so nothing below the root matches.
 The scan reports success with no entries and there is no fallback to a walk.
 
-- [ ] **5.3** `filefind-daemon: walk a root that the MFT does not list under its own path`
+- [x] **5.3** `filefind-daemon: walk a root that the MFT does not list under its own path`
 
   Tests of the path classification with an injected resolver:
   a root whose resolved path differs from its own is classified for the walk,

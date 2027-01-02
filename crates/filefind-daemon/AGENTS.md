@@ -149,6 +149,10 @@ and the root `AGENTS.md` for the general workspace rules.
 
 - **Drive roots** like "C:" and "D:" use fast MFT scanning of the whole drive.
 - **Local directories** like "C:\Users\Documents" use MFT scanning filtered to the path.
+- **Linked directories**, reached through a junction, a symbolic link, a mount point, or an 8.3 name,
+  are walked and watched, since the MFT and the journal name their content by another path.
+  They have a volume of their own with the path behind `link:` as its serial number,
+  which the volume of their drive does not replace.
 - **Mapped network drives** like "Z:" are walked and watched.
   A Samba share reports its file system as "NTFS" by default whatever it serves,
   so a drive Windows reports as remote never counts as NTFS.
