@@ -43,6 +43,9 @@ use transfer::{is_cross_device_error, move_by_verified_copy};
 /// Size of the buffer used for chunked file copying (256 KB).
 const COPY_BUFFER_SIZE: usize = 256 * 1024;
 
+/// Printed on the first Ctrl+C.
+const ABORT_MESSAGE: &str = "Stopping the current copy, its source file stays... (press Ctrl+C again to force quit)";
+
 /// A file candidate to move, keeping its stored index key separate from its filesystem path.
 #[derive(Debug, Clone)]
 pub struct MoveCandidate {
@@ -133,7 +136,7 @@ impl MoveSummary {
 /// Shows a confirmation prompt with the total size before proceeding.
 /// Filters out directories and files already within the destination tree,
 /// checks disk space, and moves files with a progress bar.
-/// Handles Ctrl+C gracefully by finishing the current file before stopping.
+/// Ctrl+C stops the current copy at its next chunk, which keeps the source and leaves no partial file.
 /// Updates the database after each successful move.
 /// A missing destination directory is created once the user has confirmed the move.
 ///
@@ -247,12 +250,7 @@ pub fn move_files(
             std::process::exit(1);
         }
         abort_flag_handler.store(true, Ordering::SeqCst);
-        eprintln!(
-            "\n{}",
-            "Aborting after current file completes... (press Ctrl+C again to force quit)"
-                .yellow()
-                .bold()
-        );
+        eprintln!("\n{}", ABORT_MESSAGE.yellow().bold());
     })
     .context("Failed to set Ctrl+C handler (it may already be registered)")?;
 
@@ -960,6 +958,7 @@ mod tests {
     use std::fs;
     use std::io::Write;
     use std::sync::atomic::AtomicBool;
+    use std::time::{Duration, Instant};
 
     use tempfile::TempDir;
 
@@ -1197,6 +1196,41 @@ mod tests {
             0,
             "no temporary copy should remain after abort"
         );
+    }
+
+    #[test]
+    fn copy_that_is_aborted_between_chunks_keeps_the_source_and_no_partial_file() {
+        let tree = TempDir::new().unwrap();
+        let destination_directory = tree.path().join("destination");
+        fs::create_dir(&destination_directory).unwrap();
+        let source = tree.path().join("source.bin");
+        let size = 64 * 1024 * 1024;
+        File::create(&source).unwrap().set_len(size).unwrap();
+        let abort_flag = AtomicBool::new(false);
+        let progress_bar = ProgressBar::hidden();
+
+        let result = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let start = Instant::now();
+                while progress_bar.position() == 0 && start.elapsed() < Duration::from_secs(10) {
+                    std::hint::spin_loop();
+                }
+                abort_flag.store(true, Ordering::SeqCst);
+            });
+            move_by_verified_copy(
+                &source,
+                &destination_directory.join("copy.bin"),
+                size,
+                &progress_bar,
+                &abort_flag,
+            )
+        });
+
+        assert!(matches!(result, Err(MoveError::Aborted)), "{result:?}");
+        assert!(progress_bar.position() > 0 && progress_bar.position() < size);
+        assert_eq!(fs::metadata(&source).unwrap().len(), size);
+        assert_eq!(fs::read_dir(&destination_directory).unwrap().count(), 0);
+        assert!(ABORT_MESSAGE.contains("Stopping the current copy"), "{ABORT_MESSAGE}");
     }
 
     #[test]

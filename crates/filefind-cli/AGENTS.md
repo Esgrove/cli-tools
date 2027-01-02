@@ -62,7 +62,8 @@ A failed change is printed as a warning and the command still runs.
   Volumes are compared with `get_volume_prefix()` from the shared library,
   by drive letter or by UNC server and share root.
 - An `indicatif` progress bar shows progress.
-  Ctrl+C aborts gracefully after the current file, and a second Ctrl+C quits immediately.
+  Ctrl+C stops the current copy at its next chunk, which keeps the source and removes the partial copy.
+  A second Ctrl+C quits immediately.
 - The confirmation prompt shows the file count, total size, skipped files, and a warning in force mode.
 - A destination on a volume without a row in the index counts as outside the index, as excluded paths do,
   so the entries of the moved files are removed. The plan says this before the prompt.

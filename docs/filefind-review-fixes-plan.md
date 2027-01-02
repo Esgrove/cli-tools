@@ -825,7 +825,7 @@ The rollback cannot be interrupted, and the only copy of the file is on the othe
   Fix: plan against the path, and create the directory after the confirmation.
   The free space check then asks the nearest existing parent.
 
-- [ ] **10.5** `filefind-cli: say that Ctrl+C stops the current copy` (P3, traced)
+- [x] **10.5** `filefind-cli: say that Ctrl+C stops the current copy` (P3, traced)
 
   The handler prints "Aborting after current file completes" (`mover.rs`, lines 243 to 248),
   while the copy stops at the next chunk (`mover/transfer.rs`, lines 100 to 129).

@@ -257,7 +257,8 @@ after displaying the normal search results.
 - **Disk space check**: Only cross-device files are counted against free space.
   Same-device renames consume no additional disk space.
 - **Progress bar** shows bytes transferred, ETA, and current filename.
-- **Ctrl+C** finishes the current file then stops. Press Ctrl+C a second time to force-quit immediately.
+- **Ctrl+C** stops the current copy, keeps its source file, and leaves no partial copy.
+  Press Ctrl+C a second time to force-quit immediately.
 - **Database update**: A move is counted as successful only after its index row is reconciled.
   On a reconciliation failure, the tool attempts to move the file back and reports any rollback failure.
 
