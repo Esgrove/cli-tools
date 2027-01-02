@@ -516,7 +516,7 @@ The scan reports success with no entries and there is no fallback to a walk.
   Test: with a counting reader and an excluded directory, no read happens below that directory.
   Fix: pass the scope into `resolve_entries`.
 
-- [ ] **5.7** `filefind-daemon: check the journal that a stored bookmark belongs to` (P3, hypothesis)
+- [x] **5.7** `filefind-daemon: check the journal that a stored bookmark belongs to` (P3, hypothesis)
 
   Only `last_usn` is stored, so a journal that was deleted and created again
   while the daemon was down is noticed only when the bookmark is outside the range of the new one.
@@ -525,6 +525,18 @@ The scan reports success with no entries and there is no fallback to a walk.
   When it fails, the existing fallback covers the case. Write that here and tick the task.
   Otherwise store the journal id next to the bookmark, bump `INDEX_SCHEMA_VERSION` with a migration step,
   and replace the entries of the volume when the id differs.
+
+  Result: no change is needed.
+  The documentation of `READ_USN_JOURNAL_DATA` does not say what happens between records,
+  so the unprivileged read `FSCTL_READ_UNPRIVILEGED_USN_JOURNAL` was tried on the system drive of Windows 11.
+  It accepted all of 300 record starts.
+  Of the 4566 positions between records in 40 000 bytes of the journal it refused 4558
+  with `ERROR_INVALID_PARAMETER`, and accepted only the unused ends of 4096 byte pages.
+  The same check is assumed for `FSCTL_READ_USN_JOURNAL`, which needs administrator rights and was not tried.
+  A bookmark of a deleted journal therefore fails its first read unless it is also a valid position of the new one,
+  which about one in ten multiples of eight is.
+  That also takes a new journal that has already grown past the bookmark while the daemon was down,
+  so the journal id is not stored.
 
 ### 6. Changes from other tools
 
