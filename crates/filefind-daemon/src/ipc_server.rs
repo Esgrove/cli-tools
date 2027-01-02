@@ -39,7 +39,7 @@ pub struct IpcServerState {
     pub indexed_files: AtomicU64,
     /// Number of indexed directories.
     pub indexed_directories: AtomicU64,
-    /// Number of monitored volumes.
+    /// Number of running USN monitors and live watches, which only the daemon sets.
     pub monitored_volumes: AtomicU64,
     /// Number of queued external path changes awaiting drain.
     pub pending_changes: AtomicUsize,
@@ -236,7 +236,6 @@ impl IpcServerState {
             self.indexed_files.store(stats.total_files, Ordering::Relaxed);
             self.indexed_directories
                 .store(stats.total_directories, Ordering::Relaxed);
-            self.monitored_volumes.store(stats.volume_count, Ordering::Relaxed);
         }
     }
 
@@ -250,7 +249,6 @@ impl IpcServerState {
         self.indexed_files.store(stats.total_files, Ordering::Relaxed);
         self.indexed_directories
             .store(stats.total_directories, Ordering::Relaxed);
-        self.monitored_volumes.store(stats.volume_count, Ordering::Relaxed);
     }
 
     /// Install `fresh` as the published in-memory index unless a newer durable revision is already published.
@@ -281,7 +279,6 @@ impl IpcServerState {
         self.indexed_files.store(stats.total_files, Ordering::Relaxed);
         self.indexed_directories
             .store(stats.total_directories, Ordering::Relaxed);
-        self.monitored_volumes.store(stats.volume_count, Ordering::Relaxed);
         true
     }
 
@@ -346,7 +343,6 @@ impl IpcServerState {
                 self.indexed_files.store(stats.total_files, Ordering::Relaxed);
                 self.indexed_directories
                     .store(stats.total_directories, Ordering::Relaxed);
-                self.monitored_volumes.store(stats.volume_count, Ordering::Relaxed);
                 false
             } else {
                 drop(guard);
@@ -1526,7 +1522,11 @@ mod tests {
 
         assert_eq!(state.indexed_files.load(Ordering::Relaxed), 1);
         assert_eq!(state.indexed_directories.load(Ordering::Relaxed), 1);
-        assert_eq!(state.monitored_volumes.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            state.monitored_volumes.load(Ordering::Relaxed),
+            0,
+            "an indexed volume is not a monitored one"
+        );
     }
 
     #[test]
@@ -2939,5 +2939,41 @@ mod test_exact_path_ipc_lookup {
             DaemonResponse::FileEntry(None) => {}
             other => panic!("expected FileEntry(None), got {other:?}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod test_monitored_volume_count {
+    use filefind_common::{IndexedVolume, VolumeType};
+
+    use super::*;
+
+    #[test]
+    fn publishing_the_index_keeps_the_count_of_the_daemon() {
+        let state = IpcServerState::new();
+        let database = Database::open_in_memory().unwrap();
+        for serial in ["FIRST", "SECOND", "THIRD"] {
+            let volume = IndexedVolume::new(serial.into(), format!("{serial}:"), VolumeType::Ntfs);
+            database.upsert_volume(&volume).unwrap();
+        }
+        state.monitored_volumes.store(7, Ordering::Relaxed);
+        let count = || state.monitored_volumes.load(Ordering::Relaxed);
+
+        state.publish_snapshot(MemoryIndex::load_from_database(&database).unwrap());
+        assert_eq!(count(), 7, "snapshot");
+
+        state.reload_memory_index(&database).unwrap();
+        state.update_from_memory_index();
+        state.update_from_database(&database);
+        assert_eq!(count(), 7, "reload");
+
+        database
+            .upsert_volume(&IndexedVolume::new("FOURTH".into(), "FOURTH:".into(), VolumeType::Ntfs))
+            .unwrap();
+        let revision = database.index_revision().unwrap();
+        state
+            .publish_delta_or_reload(&database, Some(revision), |_| {})
+            .unwrap();
+        assert_eq!(count(), 7, "delta");
     }
 }

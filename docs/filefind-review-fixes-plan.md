@@ -429,7 +429,7 @@ The events that were buffered during the startup scan are lost, and no scan foll
 Four places in [ipc_server.rs](../crates/filefind-daemon/src/ipc_server.rs) (lines 239, 253, 284, and 349)
 overwrite the same value with the number of volumes in the index on every publish.
 
-- [ ] **4.5** `filefind-daemon: report the monitors in the status, not the indexed volumes`
+- [x] **4.5** `filefind-daemon: report the monitors in the status, not the indexed volumes`
 
   Test: publishing a snapshot, a delta, and a reload leave `monitored_volumes` as the daemon set it.
   Fix: remove the four stores.
