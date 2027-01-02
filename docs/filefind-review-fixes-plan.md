@@ -692,7 +692,7 @@ and the tools stop queuing their changes, both without a message.
 
 ### 8. The index database
 
-- [ ] **8.1** `filefind-common: fold titlecase letters in the path key` (P3, traced)
+- [x] **8.1** `filefind-common: fold titlecase letters in the path key` (P3, traced)
 
   `fold_path_key` (`database/schema.rs`, lines 393 to 399) lowercases only when it sees an uppercase letter.
   A titlecase letter such as "ǅ" is not uppercase and still changes when lowercased,

@@ -23,7 +23,7 @@ use crate::types::{FileEntry, IndexedVolume, VolumeType};
 pub const INDEX_SCHEMA_COMPONENT: &str = "filefind_index";
 
 /// Current version of the index schema.
-pub const INDEX_SCHEMA_VERSION: u64 = 2;
+pub const INDEX_SCHEMA_VERSION: u64 = 3;
 
 /// Meta key storing the next monotonic volume identifier.
 pub(super) const META_NEXT_VOLUME_ID: &str = "next_volume_id";
@@ -326,6 +326,20 @@ pub(super) fn initialize_schema(database: &RedbDatabase) -> Result<()> {
                     .open_table(PENDING_PATH_CHANGES_TABLE)
                     .context("Failed to create pending path changes table")?;
             }
+            if (1..3).contains(&from_version) && secondary_indexes_active_in_write(write_transaction)? {
+                // Versions 1 and 2 stored a path without uppercase letters under the path itself,
+                // also when it held a titlecase letter that lowercasing changes.
+                let mut folded_entries = Vec::new();
+                {
+                    let files_table = write_transaction.open_table(FILES_TABLE)?;
+                    for row in files_table.iter()? {
+                        let (path_guard, _) = row?;
+                        let full_path = path_guard.value();
+                        folded_entries.push((fold_path_key(full_path).into_owned(), full_path.to_string()));
+                    }
+                }
+                write_folded_path_index(write_transaction, folded_entries)?;
+            }
             Ok(())
         },
     )?;
@@ -365,7 +379,6 @@ pub(super) fn create_secondary_file_indexes(database: &RedbDatabase) -> Result<(
             }
         }
         mft_entries.sort_unstable_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)));
-        folded_entries.sort_unstable();
 
         let _ = write_transaction.delete_multimap_table(FILES_BY_MFT_TABLE)?;
         {
@@ -377,15 +390,7 @@ pub(super) fn create_secondary_file_indexes(database: &RedbDatabase) -> Result<(
             }
         }
 
-        let _ = write_transaction.delete_multimap_table(FILES_BY_FOLDED_PATH_TABLE)?;
-        {
-            let mut folded_table = write_transaction
-                .open_multimap_table(FILES_BY_FOLDED_PATH_TABLE)
-                .context("Failed to recreate secondary folded path index table")?;
-            for (folded_path, full_path) in &folded_entries {
-                folded_table.insert(folded_path.as_str(), full_path.as_str())?;
-            }
-        }
+        write_folded_path_index(&write_transaction, folded_entries)?;
         {
             let mut meta_table = write_transaction
                 .open_table(META_TABLE)
@@ -455,12 +460,15 @@ pub(super) fn missing_secondary_file_indexes(database: &RedbDatabase) -> Result<
 
 /// Return the key of `path` in the folded path index, the path in Unicode lowercase.
 ///
-/// A path with no uppercase letters is returned as is.
+/// A path that lowercasing leaves as it is gets returned without a copy.
 pub(super) fn fold_path_key(path: &str) -> Cow<'_, str> {
-    if path.chars().any(char::is_uppercase) {
-        Cow::Owned(path.to_lowercase())
-    } else {
+    let is_lowercase = path
+        .chars()
+        .all(|character| character.to_lowercase().eq(std::iter::once(character)));
+    if is_lowercase {
         Cow::Borrowed(path)
+    } else {
+        Cow::Owned(path.to_lowercase())
     }
 }
 
@@ -601,6 +609,22 @@ fn create_version_1(write_transaction: &WriteTransaction) -> Result<()> {
     let _ = write_transaction
         .open_table(PENDING_PATH_CHANGES_V1_TABLE)
         .context("Failed to create the version 1 pending path changes table")?;
+    Ok(())
+}
+
+/// Replace the folded path index with `folded_entries`, the pairs of folded and stored path of every file.
+fn write_folded_path_index(
+    write_transaction: &WriteTransaction,
+    mut folded_entries: Vec<(String, String)>,
+) -> Result<()> {
+    folded_entries.sort_unstable();
+    let _ = write_transaction.delete_multimap_table(FILES_BY_FOLDED_PATH_TABLE)?;
+    let mut folded_table = write_transaction
+        .open_multimap_table(FILES_BY_FOLDED_PATH_TABLE)
+        .context("Failed to recreate secondary folded path index table")?;
+    for (folded_path, full_path) in &folded_entries {
+        folded_table.insert(folded_path.as_str(), full_path.as_str())?;
+    }
     Ok(())
 }
 
@@ -787,6 +811,76 @@ mod test_folded_path_index {
         assert_eq!(fold_path_key(r"C:\Media\Clip.MKV"), r"c:\media\clip.mkv");
         assert_eq!(fold_path_key(r"C:\Ääni\ÉTÉ.flac"), r"c:\ääni\été.flac");
         assert_eq!(fold_path_key(""), "");
+    }
+
+    #[test]
+    fn fold_path_key_folds_titlecase_letters() {
+        assert_eq!(fold_path_key(r"c:\media\ǅ.mkv"), r"c:\media\ǆ.mkv");
+        assert_eq!(fold_path_key(r"C:\Media\ǅ.mkv"), r"c:\media\ǆ.mkv");
+        assert!(matches!(fold_path_key(r"c:\media\ǆ.mkv"), Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn lookup_finds_a_titlecase_letter_with_and_without_an_uppercase_one() {
+        let (database, volume_id) = database_with_volume();
+        database
+            .insert_file(&entry(volume_id, r"c:\media\ǅ.mkv", false, None))
+            .unwrap();
+
+        for spelling in [
+            r"c:\media\ǅ.mkv",
+            r"C:\Media\ǅ.mkv",
+            r"c:\media\ǆ.mkv",
+            r"c:\media\Ǆ.mkv",
+        ] {
+            assert_eq!(
+                lookup(&database, spelling).as_deref(),
+                Some(r"c:\media\ǅ.mkv"),
+                "{spelling}"
+            );
+        }
+    }
+
+    #[test]
+    fn opening_an_index_of_version_2_rebuilds_its_keys() {
+        let directory = TempDir::new().unwrap();
+        let path = directory.path().join("index.redb");
+        let stored_path = r"c:\media\ǅ.mkv";
+        let database = Database::open(&path).unwrap();
+        let volume_id = database
+            .upsert_volume(&IndexedVolume::new("VOL1".into(), "C:".into(), VolumeType::Ntfs))
+            .unwrap();
+        database
+            .insert_file(&entry(volume_id, stored_path, false, Some(7)))
+            .unwrap();
+        // Version 2 stored a path without an uppercase letter under the path itself.
+        let write_transaction = database.inner().begin_write().unwrap();
+        {
+            let mut folded_table = write_transaction
+                .open_multimap_table(FILES_BY_FOLDED_PATH_TABLE)
+                .unwrap();
+            folded_table
+                .remove(fold_path_key(stored_path).as_ref(), stored_path)
+                .unwrap();
+            folded_table.insert(stored_path, stored_path).unwrap();
+            let versions: TableDefinition<'_, &str, u64> = TableDefinition::new("schema_versions");
+            write_transaction
+                .open_table(versions)
+                .unwrap()
+                .insert(INDEX_SCHEMA_COMPONENT, 2)
+                .unwrap();
+        }
+        write_transaction.commit().unwrap();
+        drop(database);
+
+        let reopened = Database::open(&path).unwrap();
+
+        assert_folded_index_matches_files(&reopened);
+        assert_eq!(lookup(&reopened, r"C:\Media\ǅ.mkv").as_deref(), Some(stored_path));
+        assert_eq!(
+            reopened.get_path_by_mft_reference(volume_id, 7).unwrap().as_deref(),
+            Some(stored_path)
+        );
     }
 
     #[test]
