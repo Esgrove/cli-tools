@@ -298,7 +298,7 @@ One commit each, in any order.
   Done by truncating at the start and raising the minimum to 720 pixels,
   which the snapshot shows to leave about 200 pixels for the paths.
 
-- [ ] **4.10** `filemove-gui: label the time left, and add keys for a row`
+- [x] **4.10** `filemove-gui: label the time left, and add keys for a row`
 
   Write the time as "3:12 left" in `JobRow::rate_text`.
   A focused row takes Space for pause and continue, and Delete for removing a job that ended.

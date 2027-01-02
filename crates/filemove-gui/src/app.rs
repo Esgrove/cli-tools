@@ -19,7 +19,7 @@ use gpui_kit::{
 use crate::all_jobs::MainMenu;
 use crate::attention::Attention;
 use crate::closing::WindowActions;
-use crate::control_ids::{EMPTY_HINT, MAIN_MENU, SETTINGS};
+use crate::control_ids::{EMPTY_HINT, JOB_ROW, MAIN_MENU, SETTINGS, of_job};
 use crate::file_table::FileTable;
 use crate::job_row::{JobRow, update_rows};
 use crate::overall::OverallProgress;
@@ -285,7 +285,7 @@ impl AppView {
 }
 
 impl Render for AppView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = palette(cx);
         let content = div()
             .size_full()
@@ -315,7 +315,11 @@ impl Render for AppView {
                 .gap_1()
                 .p_2()
                 .overflow_y_scroll()
-                .children(self.rows.iter().map(|row| self.render_row(row, cx)))
+                .children(self.rows.iter().map(|row| {
+                    let focus = window.use_keyed_state(of_job(JOB_ROW, row.id()), cx, |_, cx| cx.focus_handle());
+                    let focus = focus.read(cx).clone();
+                    self.render_row(row, &focus, cx)
+                }))
         };
         let selection = (!self.selection.is_empty()).then(|| self.render_selection(cx));
         let hovered = cx.theme().colors.list_hover;

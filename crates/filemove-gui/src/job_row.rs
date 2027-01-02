@@ -114,7 +114,7 @@ impl JobRow {
     #[must_use]
     pub fn rate_text(&self) -> String {
         join_present(&[
-            self.time_left().map(format_time_left),
+            self.time_left().map(|time| format!("{} left", format_time_left(time))),
             self.fraction().map(format_percent),
             self.speed().map(format_speed),
         ])
@@ -341,7 +341,7 @@ mod test_job_row {
         }
         assert_eq!(row.speed(), Some(10 * MIB));
         assert_eq!(row.time_left(), Some(seconds(7)));
-        assert_eq!(row.rate_text(), "0:07  30%  10.00 MB/s");
+        assert_eq!(row.rate_text(), "0:07 left  30%  10.00 MB/s");
         assert_eq!(row.bytes_text(), "30.00 MB of 100.00 MB");
         assert_eq!(row.files_text(), "70 files left");
         assert_eq!(row.state_text(), "Copying");

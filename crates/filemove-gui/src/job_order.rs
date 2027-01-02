@@ -1,4 +1,4 @@
-//! Moving waiting jobs: dragging a row by its handle, the menu of a row, and its keys.
+//! Moving waiting jobs by dragging a row by its handle, and the menu and the keys of a row.
 
 use cli_tools_filemove::{JobCommand, JobId, QueueMove};
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
@@ -9,6 +9,13 @@ use gpui_kit::{
 use crate::app::AppView;
 use crate::job_row::JobRow;
 use crate::theme::{color, palette};
+
+/// Keys that remove a job. The delete key of a Mac keyboard is the backspace key of others.
+const REMOVE_KEYS: &[&str] = if cfg!(target_os = "macos") {
+    &["delete", "backspace"]
+} else {
+    &["delete"]
+};
 
 /// A job that is being dragged, which is drawn below the pointer.
 #[derive(Debug, Clone)]
@@ -84,6 +91,24 @@ impl AppView {
             std::cmp::Ordering::Greater => QueueMove::Before(onto),
         };
         self.run_command(dragged, JobCommand::Reorder(queue_move), cx);
+    }
+
+    /// Pause or continue the job of the focused row with Space, and remove one that ended with Delete.
+    pub(crate) fn on_focused_row_key(&mut self, id: JobId, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        let Some(row) = self.rows.iter().find(|row| row.id() == id) else {
+            return;
+        };
+        if event.is_held || event.keystroke.modifiers.modified() {
+            return;
+        }
+        let command = match event.keystroke.key.as_str() {
+            "space" if row.can_pause() => JobCommand::Pause,
+            "space" if row.can_resume() => JobCommand::Resume,
+            key if REMOVE_KEYS.contains(&key) && row.status.state.is_final() => JobCommand::Remove,
+            _ => return,
+        };
+        cx.stop_propagation();
+        self.run_command(id, command, cx);
     }
 
     /// Change the place of the focused row with the arrow keys and Alt, and start it with Alt and Enter.

@@ -258,6 +258,40 @@ async fn only_finished_jobs_are_removed_together(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+async fn a_job_is_paused_continued_and_removed_with_the_keyboard(cx: &mut TestAppContext) {
+    let (fixture, gate) = Fixture::with_gate(cx);
+    let id = fixture.copy(&["one.txt"]);
+    fixture.wait_for_state(cx, id, JobState::Running).await;
+    fixture.drive(cx, |window, cx| {
+        window.click(of_job(JOB_ROW, id), cx);
+        // A job that has not ended stays.
+        window.press("delete", cx);
+        window.press("space", cx);
+    });
+    assert_eq!(fixture.job(id).state, JobState::Paused);
+    fixture.drive(cx, |window, cx| window.press("space", cx));
+    assert_eq!(fixture.job(id).state, JobState::Running);
+
+    // Space belongs to the focused button, which opens and closes the file list.
+    fixture.drive(cx, |window, cx| {
+        window.press("tab", cx);
+        window.press("space", cx);
+    });
+    assert!(fixture.view.read_with(cx, |view, _| view.file_table.is_some()));
+    fixture.drive(cx, |window, cx| window.press("space", cx));
+    assert!(fixture.view.read_with(cx, |view, _| view.file_table.is_none()));
+    assert_eq!(fixture.job(id).state, JobState::Running);
+
+    gate.open();
+    fixture.wait_for_state(cx, id, JobState::Finished).await;
+    fixture.drive(cx, |window, cx| {
+        window.click(of_job(JOB_ROW, id), cx);
+        window.press("delete", cx);
+    });
+    assert_eq!(fixture.queue.jobs(), []);
+}
+
+#[gpui_kit::test]
 async fn an_answer_for_all_files_is_asked_for_once(cx: &mut TestAppContext) {
     let fixture = Fixture::new(cx);
     for name in ["one.txt", "two.txt", "three.txt"] {

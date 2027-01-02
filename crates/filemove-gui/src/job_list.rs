@@ -5,8 +5,8 @@ use gpui_kit::component::menu::ContextMenuExt as _;
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, AppContext as _, Context, Div, Hsla, InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Role,
-    SharedString, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, div, px,
+    App, AppContext as _, Context, Div, FocusHandle, Hsla, InteractiveElement as _, IntoElement, ParentElement as _,
+    Pixels, Role, SharedString, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, div, px,
 };
 
 use crate::app::AppView;
@@ -17,24 +17,32 @@ use crate::speed_graph::speed_graph;
 use crate::theme::{color, palette};
 
 /// Width of the numbers on the right.
-const NUMBERS_WIDTH: Pixels = px(210.0);
+const NUMBERS_WIDTH: Pixels = px(230.0);
 
 /// Width of the job number.
 const JOB_NUMBER_WIDTH: Pixels = px(28.0);
 
 impl AppView {
     /// One job with its paths, its state, and its numbers.
-    pub(crate) fn render_row(&self, row: &JobRow, cx: &Context<Self>) -> impl IntoElement + use<> {
+    pub(crate) fn render_row(&self, row: &JobRow, focus: &FocusHandle, cx: &Context<Self>) -> impl IntoElement + use<> {
         let theme = cx.theme();
         let hovered = theme.colors.list_hover;
         let id = row.id();
         let (entries, view) = (RowMenu::from(row), cx.weak_entity());
+        let row_focus = focus.clone();
         div()
             .id(of_job(JOB_ROW, id))
             .role(Role::ListItem)
             .aria_label(row_label(row))
+            .track_focus(focus)
             .tab_index(0)
-            .on_key_down(cx.listener(move |view, event, _, cx| view.on_row_key(id, event, cx)))
+            .on_key_down(cx.listener(move |view, event, window, cx| {
+                // The keys of a focused button or table in the row bubble up to here.
+                if row_focus.is_focused(window) {
+                    view.on_focused_row_key(id, event, cx);
+                }
+                view.on_row_key(id, event, cx);
+            }))
             .drag_over::<DraggedJob>(move |style, _, _, _| style.bg(hovered))
             .on_drop(cx.listener(move |view, dragged: &DraggedJob, _, cx| view.drop_job(dragged.id, id, cx)))
             .test_support()
