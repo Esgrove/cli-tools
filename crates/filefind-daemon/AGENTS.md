@@ -103,6 +103,9 @@ and the root `AGENTS.md` for the general workspace rules.
   The secondary file indexes are dropped while the volumes are written and rebuilt once at the end.
   Use it for complete rebuilds.
   Clean mode is used automatically when the database is empty.
+- `filefindd scan` next to a running daemon only asks that daemon to scan,
+  since a second scan could put back a name the daemon has renamed and move its USN bookmark backwards.
+  A clean scan, or a scan of a path outside the configured ones, is refused until the daemon is stopped.
 - The roots scan concurrently, and the database writes their results one at a time as they finish.
   Each root logs a "Scanned" line with its scan time when its scan finishes,
   and an "Indexed" line with its write time once its entries are in the index.

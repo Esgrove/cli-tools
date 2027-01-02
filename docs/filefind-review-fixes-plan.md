@@ -499,7 +499,7 @@ The scan reports success with no entries and there is no fallback to a walk.
   No volume without a journal is available to a test, so this task has no reproducing test.
   Say so in the commit body.
 
-- [ ] **5.5** `filefind-daemon: hand a scan to the running daemon` (P3, reviewer traced)
+- [x] **5.5** `filefind-daemon: hand a scan to the running daemon` (P3, reviewer traced)
 
   `filefindd scan` (`main.rs`, line 181) scans next to a running daemon.
   Its snapshot can put back a name the daemon has already renamed and move the bookmark backwards,

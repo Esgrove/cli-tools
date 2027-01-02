@@ -14,7 +14,7 @@ use cli_tools_common::{
     detach_process, format_number, get_user_confirmation, print_cyan, print_error, print_green, print_yellow,
 };
 use colored::Colorize;
-use filefind_common::{Config, DaemonStateInfo, Database, IndexedVolume, IpcClient};
+use filefind_common::{Config, DaemonStateInfo, Database, IndexScope, IndexedVolume, IpcClient};
 use tracing::{error, info};
 
 use crate::daemon::{Daemon, DaemonOptions};
@@ -84,6 +84,30 @@ pub fn stop_daemon() {
             print_error!("Failed to stop daemon: {}", error);
         }
     }
+}
+
+/// Have the running daemon scan its paths, since a scan next to it could undo the changes it follows.
+///
+/// # Errors
+/// Returns an error if the daemon refuses the request, or if it cannot do the scan that was asked for,
+/// which is a clean scan or a scan of a `path` outside the paths it indexes.
+pub fn hand_scan_to_daemon(client: &IpcClient, path: Option<&Path>, force: bool, config: &Config) -> Result<()> {
+    if force {
+        anyhow::bail!("Cannot run a clean scan while filefindd is running. Stop it first with 'filefindd stop'.");
+    }
+    if let Some(path) = path {
+        let absolute = std::path::absolute(path)
+            .with_context(|| format!("Failed to resolve the absolute path of {}", path.display()))?;
+        if !IndexScope::from_daemon_config(&config.daemon).is_included(&absolute.to_string_lossy(), None) {
+            anyhow::bail!(
+                "{} is not among the paths that the running filefindd indexes. Stop it first with 'filefindd stop'.",
+                absolute.display()
+            );
+        }
+    }
+    client.rescan()?;
+    print_green!("The running daemon scans its paths");
+    Ok(())
 }
 
 /// Show daemon status.

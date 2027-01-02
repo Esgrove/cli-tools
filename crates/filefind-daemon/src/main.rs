@@ -77,7 +77,7 @@ enum Command {
     /// Check daemon status
     Status,
 
-    /// Perform a one-time scan without starting the daemon
+    /// Perform a one-time scan without starting the daemon, or have the running daemon scan
     Scan {
         /// Specific path to scan (defaults to all configured drives)
         #[arg(value_hint = clap::ValueHint::DirPath)]
@@ -179,7 +179,14 @@ fn main() -> Result<()> {
             Ok(())
         }
         Some(Command::Status) => commands::show_status(&config),
-        Some(Command::Scan { path, .. }) => tokio::runtime::Runtime::new()?.block_on(scanner::run_scan(path, &config)),
+        Some(Command::Scan { path, force }) => {
+            let client = IpcClient::new();
+            if client.is_daemon_running() {
+                commands::hand_scan_to_daemon(&client, path.as_deref(), force, &config)
+            } else {
+                tokio::runtime::Runtime::new()?.block_on(scanner::run_scan(path, &config))
+            }
+        }
         Some(Command::Stats) => commands::show_stats(&config),
         Some(Command::Volumes { detailed }) => commands::list_volumes(&config.database_path(), detailed),
         Some(Command::Detect) => {
