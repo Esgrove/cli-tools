@@ -841,18 +841,17 @@ fn file_move_already_observed(
     let Ok(Some(new_row)) = session.get_file_by_path(new_key) else {
         return false;
     };
+    let is_file = |path: &Path| std::fs::symlink_metadata(path).is_ok_and(|metadata| !metadata.is_dir());
+    let is_source_reused =
+        || is_file(old_disk_path) && !cli_tools_common::paths_refer_to_same_entry(old_disk_path, new_disk_path);
     if let Some(dest_ref) = dest_mft_reference
         && new_row.mft_reference == Some(dest_ref)
         && old_row.mft_reference != Some(dest_ref)
     {
-        return true;
+        // A source row without a reference can be the moved file itself, as after a move from a share.
+        return old_row.mft_reference.is_some() || is_source_reused();
     }
-    let old_live = std::fs::symlink_metadata(old_disk_path).is_ok_and(|meta| !meta.is_dir());
-    let new_live = std::fs::symlink_metadata(new_disk_path).is_ok_and(|meta| !meta.is_dir());
-    old_live
-        && new_live
-        && !cli_tools_common::paths_refer_to_same_entry(old_disk_path, new_disk_path)
-        && stored_row_matches_disk(&new_row, new_disk_path) == Some(true)
+    is_source_reused() && is_file(new_disk_path) && stored_row_matches_disk(&new_row, new_disk_path) == Some(true)
 }
 
 /// Return whether a queued directory move was already observed while a distinct directory now exists at `old_disk_path`.
@@ -2549,6 +2548,59 @@ mod test_moved_file_references {
     /// The absolute spelling of `path` with native separators, as the updater stores and looks up paths.
     fn path_string(path: &Path) -> String {
         std::path::absolute(path).unwrap().to_string_lossy().into_owned()
+    }
+
+    /// Index a file of a share that was moved to the first drive, whose journal has already added the destination.
+    fn move_from_share_that_the_journal_followed(drives: &TwoDrives) -> (PathBuf, PathBuf) {
+        let share = drives.tree.dir("share");
+        let source = drives.tree.file("share/movie.mkv");
+        let volume = IndexedVolume::new_walked(&path_string(&share), VolumeType::Network);
+        let share_volume = drives.database().upsert_volume(&volume).unwrap();
+        let entry = FileEntry::new(share_volume, "movie.mkv".into(), path_string(&source), false);
+        drives.database().insert_file(&entry).unwrap();
+        let destination = drives.tree.join("first/movie.mkv");
+        fs::rename(&source, &destination).unwrap();
+        drives.index(drives.first_volume, &destination);
+        (source, destination)
+    }
+
+    #[test]
+    fn source_of_a_move_that_the_journal_added_leaves_the_index() {
+        let drives = TwoDrives::new();
+        let (source, destination) = move_from_share_that_the_journal_followed(&drives);
+
+        drives.apply(PathChange::moved_file(source.clone(), destination.clone()));
+
+        assert!(
+            drives
+                .database()
+                .get_file_by_path(&path_string(&source))
+                .unwrap()
+                .is_none()
+        );
+        drives.assert_indexed_with_reference(drives.first_volume, &destination);
+    }
+
+    #[test]
+    fn source_path_that_holds_another_file_stays_in_the_index() {
+        let drives = TwoDrives::new();
+        let (source, destination) = move_from_share_that_the_journal_followed(&drives);
+        fs::write(&source, "another file").unwrap();
+
+        let report = IndexUpdater::open_with_config(&drives.config)
+            .unwrap()
+            .unwrap()
+            .apply(&[PathChange::moved_file(source.clone(), destination.clone())]);
+
+        assert_eq!((report.moved, report.not_indexed), (0, 1), "{:?}", report.errors);
+        assert!(
+            drives
+                .database()
+                .get_file_by_path(&path_string(&source))
+                .unwrap()
+                .is_some()
+        );
+        drives.assert_indexed_with_reference(drives.first_volume, &destination);
     }
 
     #[test]

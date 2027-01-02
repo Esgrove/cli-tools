@@ -555,7 +555,7 @@ A file moved from a share to an NTFS drive while the daemon runs is such a case:
 the journal has added the destination, the queued move is skipped, and the source row stays until the next prune.
 The doc comment says the source path must have been reused by another file, which this branch never checks.
 
-- [ ] **6.2** `filefind-common: remove the source of a move that the journal has added`
+- [x] **6.2** `filefind-common: remove the source of a move that the journal has added`
 
   Tests: an indexed source without a reference on a walked volume,
   and a destination row with the reference of the file on disk.
