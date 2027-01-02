@@ -246,6 +246,16 @@ impl AnalyticsCache {
         }
     }
 
+    /// Return the newest generation with a cached snapshot, or zero without one.
+    #[must_use]
+    pub fn newest_generation(&self) -> u64 {
+        self.entries
+            .read()
+            .ok()
+            .and_then(|entries| entries.values().map(|entry| entry.generation).max())
+            .unwrap_or(0)
+    }
+
     /// Store a newly fetched analytics snapshot without an in-process rollup.
     pub fn insert_analytics(&self, volume_id: Option<i64>, generation: u64, analytics: Arc<IndexAnalytics>) {
         if let Ok(mut guard) = self.entries.write() {
@@ -497,6 +507,21 @@ impl WebDataSource {
     #[must_use]
     pub fn database_identity(&self) -> Option<String> {
         self.database_path().map(filefind_common::database_identity)
+    }
+
+    /// Return the newest index generation this source holds, without asking the daemon or waiting for the index.
+    ///
+    /// Zero when the index is being written and nothing was computed from it yet,
+    /// and for a daemon behind IPC that has answered no analytics query yet.
+    #[must_use]
+    pub fn held_generation(&self) -> u64 {
+        match self {
+            Self::InProcess(source) => source
+                .memory_index
+                .try_read()
+                .map_or_else(|_| source.cache.newest_generation(), |index| index.generation()),
+            Self::Ipc(source) => source.cache.newest_generation(),
+        }
     }
 
     /// Return the on-disk size of `filefind.redb` in bytes (`0` when unavailable).

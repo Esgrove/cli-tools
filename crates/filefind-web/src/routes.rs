@@ -215,17 +215,15 @@ async fn app_js_handler() -> Response {
 }
 
 /// Lightweight health endpoint used by the CLI, daemon, and tray to inspect a running server.
+///
+/// A probe gives up within a fraction of a second, so the answer asks no daemon and waits for no index.
 #[axum::debug_handler]
 async fn health_handler(State(state): State<AppState>) -> Json<WebHealthResponse> {
-    let source = state.source.clone();
-    let generation = tokio::task::spawn_blocking(move || source.daemon_status().index_generation)
-        .await
-        .unwrap_or(0);
     Json(WebHealthResponse {
         service: WEB_SERVICE_NAME.to_string(),
         status: "ok".to_string(),
         source: state.source.source_kind(),
-        generation,
+        generation: state.source.held_generation(),
         allow_mutations: state.allow_mutations,
         database_id: state.source.database_identity(),
     })

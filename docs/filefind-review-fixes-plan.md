@@ -901,7 +901,7 @@ Its `<img>` requests to `/api/search` are served too, each a scan of the index.
   Test: the stream of `build_router(AppState::new(..))` delivers a status event.
   Fix: keep the sender in the state, or treat a closed channel as no signal.
 
-- [ ] **11.3** `filefind-web: answer the health probe without syncing the index` (P3, hypothesis for the timing)
+- [x] **11.3** `filefind-web: answer the health probe without syncing the index` (P3, hypothesis for the timing)
 
   `/api/health` waits for `daemon_status()` (`routes.rs`, lines 198 to 212), which can drain the queue
   and reload the index.

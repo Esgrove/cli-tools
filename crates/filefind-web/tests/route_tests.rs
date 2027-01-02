@@ -362,3 +362,18 @@ async fn event_stream_of_a_router_without_a_shutdown_signal_delivers_the_status(
     let data = frame.into_data().expect("the frame holds data");
     assert!(data.starts_with(b"event: status"), "{data:?}");
 }
+
+#[tokio::test]
+async fn health_is_answered_while_the_daemon_status_blocks() {
+    let app = TestApp::with_daemon();
+    let daemon = app.daemon.as_ref().expect("the app has a daemon");
+    daemon.is_status_blocked.store(true, Ordering::Relaxed);
+
+    let health = tokio::time::timeout(Duration::from_secs(5), app.get("/api/health")).await;
+    daemon.is_status_blocked.store(false, Ordering::Relaxed);
+
+    let health = health.expect("the probe is answered within the timeout");
+    assert_eq!(health.status, StatusCode::OK);
+    let held_generation = app.get("/api/overview").await.json()["generation"].clone();
+    assert_eq!(health.json()["generation"], held_generation);
+}

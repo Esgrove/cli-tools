@@ -26,7 +26,7 @@ pub struct WebHealthResponse {
     pub status: String,
     /// Active backend data source mode.
     pub source: DataSourceKind,
-    /// Monotonic index generation currently served.
+    /// Newest index generation the server holds, or zero while it holds none.
     pub generation: u64,
     /// Whether file move and trash mutations are enabled.
     pub allow_mutations: bool,

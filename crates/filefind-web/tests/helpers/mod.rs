@@ -10,6 +10,7 @@ use std::fs;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 
 use anyhow::Result;
 use axum::Router;
@@ -40,6 +41,8 @@ pub struct MockDaemonControl {
     pub drain_calls: AtomicUsize,
     /// Whether the mock daemon currently reports itself as paused.
     pub is_paused: AtomicBool,
+    /// Whether a status request waits, as it does while the daemon syncs its index.
+    pub is_status_blocked: AtomicBool,
 }
 
 /// In-process test app holding the Axum router, shared state, temporary root, and optional mock daemon.
@@ -66,6 +69,9 @@ pub struct TestResponse {
 
 impl DaemonControl for MockDaemonControl {
     fn get_status(&self) -> DaemonStatus {
+        while self.is_status_blocked.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
         DaemonStatus {
             state: DaemonStateInfo::Running,
             indexed_files: 3,
