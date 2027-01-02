@@ -33,7 +33,7 @@ mod transfer;
 
 use planning::{
     SkipReason, SkippedFile, candidate_live_size, check_disk_space, cross_device_candidate_size, filter_candidates,
-    normalize_destination,
+    resolve_destination,
 };
 use rollback::{restore_destination_backup, rollback_unreconciled_move, stage_destination_backup};
 use transfer::{MoveError, move_single_file};
@@ -135,6 +135,7 @@ impl MoveSummary {
 /// checks disk space, and moves files with a progress bar.
 /// Handles Ctrl+C gracefully by finishing the current file before stopping.
 /// Updates the database after each successful move.
+/// A missing destination directory is created once the user has confirmed the move.
 ///
 /// When `force_overwrite` is true, existing files at the destination will be overwritten.
 /// Otherwise they are skipped and listed at the end.
@@ -161,25 +162,15 @@ pub fn move_files(
         return Ok(());
     }
 
-    // Ensure destination directory exists
-    if !destination.exists() {
-        fs::create_dir_all(destination)
-            .with_context(|| format!("Failed to create destination directory: {}", destination.display()))?;
-        println!("Created destination directory: {}", destination.display());
-    } else if !destination.is_dir() {
+    if destination.exists() && !destination.is_dir() {
         bail!(
             "Destination path exists but is not a directory: {}",
             destination.display()
         );
     }
 
-    // Canonicalize destination for reliable path comparison,
-    // then normalize back to drive-letter form so comparisons match database paths.
-    let original_destination = destination;
-    let destination = destination
-        .canonicalize()
-        .with_context(|| format!("Failed to resolve destination path: {}", destination.display()))?;
-    let destination = normalize_destination(&destination, original_destination);
+    let requested_destination = destination;
+    let destination = resolve_destination(requested_destination)?;
 
     // Filter out files already in the destination directory and detect name conflicts
     let filter_result = filter_candidates(candidates, &destination, force_overwrite);
@@ -230,6 +221,16 @@ pub fn move_files(
     if !prompt_confirmation()? {
         println!("{}", "Move cancelled.".yellow());
         return Ok(());
+    }
+
+    if !requested_destination.exists() {
+        fs::create_dir_all(requested_destination).with_context(|| {
+            format!(
+                "Failed to create destination directory: {}",
+                requested_destination.display()
+            )
+        })?;
+        println!("Created destination directory: {}", requested_destination.display());
     }
 
     // Set up Ctrl+C handler (can only be called once per process)

@@ -926,3 +926,56 @@ fn move_plan_says_when_the_files_leave_the_index() {
         assert_eq!(stored.is_some(), !leaves_index);
     }
 }
+
+#[test]
+fn destination_is_created_only_when_a_move_is_confirmed() {
+    let harness = CliHarness::new();
+    let source = harness.root.join("note.txt");
+    fs::write(&source, "note").unwrap();
+    let database = harness.open_database();
+    let volume = IndexedVolume::new(
+        "CREATE".into(),
+        harness.root.to_string_lossy().into_owned(),
+        VolumeType::Local,
+    );
+    let volume_id = database.upsert_volume(&volume).unwrap();
+    database.insert_file(&indexed_file(volume_id, &source, 4)).unwrap();
+    drop(database);
+    let destination = harness.root.join("new").join("nested");
+    let argument = destination.to_string_lossy().into_owned();
+    let move_note = |answer: &str| {
+        let output = harness.run_with_stdin(&["-l", "--move", &argument, "note.txt"], answer);
+        assert!(output.status.success(), "{output:?}");
+    };
+
+    move_note("n\n");
+    assert!(!harness.root.join("new").exists());
+    assert!(source.is_file());
+
+    move_note("y\n");
+    assert_eq!(fs::read_to_string(destination.join("note.txt")).unwrap(), "note");
+    let stored = harness
+        .open_database()
+        .get_file_by_path(&destination.join("note.txt").to_string_lossy())
+        .unwrap();
+    assert!(stored.is_some());
+}
+
+#[test]
+fn destination_is_not_created_when_no_file_moves() {
+    let harness = CliHarness::new();
+    let database = harness.open_database();
+    let volume = IndexedVolume::new(
+        "NOTHING".into(),
+        harness.root.to_string_lossy().into_owned(),
+        VolumeType::Local,
+    );
+    database.upsert_volume(&volume).unwrap();
+    drop(database);
+    let destination = harness.root.join("new");
+
+    let output = harness.run_with_stdin(&["-l", "--move", &destination.to_string_lossy(), "note.txt"], "y\n");
+
+    assert!(output.status.success(), "{output:?}");
+    assert!(!destination.exists());
+}

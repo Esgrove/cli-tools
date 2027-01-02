@@ -47,7 +47,7 @@ pub use desktop::{open_path, open_url, reveal_path};
 pub use diff::{color_diff, diff_lines, show_diff};
 pub use drive::{
     available_disk_space, is_definitively_missing, is_network_path, is_read_only_filesystem, is_unc_path,
-    mount_root_is_available, try_available_disk_space, volume_mount_root,
+    mount_root_is_available, nearest_existing_directory, try_available_disk_space, volume_mount_root,
 };
 pub use file_handling::{
     CopyOptions, CopyOutcome, CopyProgress, CopyVerifier, MoveResult, OverwritePolicy, PathChange, RegularFileIdentity,

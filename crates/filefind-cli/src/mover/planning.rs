@@ -6,10 +6,10 @@
 use std::fs;
 #[cfg(not(windows))]
 use std::os::unix::fs::MetadataExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use anyhow::{Result, bail};
-use cli_tools_common::{format_size, try_available_disk_space};
+use anyhow::{Context, Result, bail};
+use cli_tools_common::{format_size, nearest_existing_directory, try_available_disk_space};
 #[cfg(windows)]
 use filefind_common::get_volume_prefix;
 #[cfg(test)]
@@ -85,7 +85,9 @@ pub(super) fn cross_device_candidate_size(candidates: &[&MoveCandidate], destina
 /// which is exact for any mount layout, and counts a file whose device is unknown as cross-device.
 #[cfg(not(windows))]
 pub(super) fn cross_device_candidate_size(candidates: &[&MoveCandidate], destination: &Path) -> u64 {
-    let destination_device = fs::metadata(destination).ok().map(|metadata| metadata.dev());
+    let destination_device = fs::metadata(nearest_existing_directory(destination))
+        .ok()
+        .map(|metadata| metadata.dev());
 
     candidates
         .iter()
@@ -117,8 +119,32 @@ pub(super) fn filter_candidates<'a>(
 /// # Errors
 /// Returns an error if the space cannot be determined or is insufficient.
 pub(super) fn check_disk_space(destination: &Path, required_bytes: u64) -> Result<()> {
-    let available = try_available_disk_space(destination)?;
+    let available = try_available_disk_space(&nearest_existing_directory(destination))?;
     ensure_enough_space(required_bytes, available)
+}
+
+/// Resolve `destination` for reliable path comparison, also while it does not exist yet.
+///
+/// The nearest existing directory above it is canonicalized, and the missing part is appended as written.
+///
+/// # Errors
+/// Returns an error if no directory above `destination` exists or can be resolved.
+pub(super) fn resolve_destination(destination: &Path) -> Result<PathBuf> {
+    let absolute = std::path::absolute(destination)
+        .with_context(|| format!("Failed to resolve destination path: {}", destination.display()))?;
+    let existing = nearest_existing_directory(&absolute);
+    let Ok(missing) = absolute.strip_prefix(&existing) else {
+        bail!("The destination is on no available drive: {}", destination.display());
+    };
+    let canonical = existing
+        .canonicalize()
+        .with_context(|| format!("Failed to resolve destination path: {}", existing.display()))?;
+    let resolved = normalize_destination(&canonical, destination);
+    if missing.as_os_str().is_empty() {
+        Ok(resolved)
+    } else {
+        Ok(resolved.join(missing))
+    }
 }
 
 /// Normalize a canonicalized destination path back to drive-letter form.
@@ -131,7 +157,7 @@ pub(super) fn check_disk_space(destination: &Path, required_bytes: u64) -> Resul
 /// This function converts the canonicalized path back to the
 /// drive-letter form by looking up the original path's drive mapping.
 /// If no mapping is found, it at least normalizes the `\\?\UNC\` prefix to `\\` and strips plain `\\?\`.
-pub(super) fn normalize_destination(canonical: &Path, original: &Path) -> std::path::PathBuf {
+fn normalize_destination(canonical: &Path, original: &Path) -> PathBuf {
     let canonical_str = canonical.to_string_lossy();
 
     // Handle \\?\UNC\server\share\path → \\server\share\path
@@ -146,12 +172,12 @@ pub(super) fn normalize_destination(canonical: &Path, original: &Path) -> std::p
             return drive_path;
         }
 
-        return std::path::PathBuf::from(unc_path);
+        return PathBuf::from(unc_path);
     }
 
     // Handle \\?\C:\path → C:\path for local drives
     if let Some(rest) = canonical_str.strip_prefix(r"\\?\") {
-        return std::path::PathBuf::from(rest.to_string());
+        return PathBuf::from(rest.to_string());
     }
 
     canonical.to_path_buf()
@@ -280,7 +306,8 @@ fn destination_is_case_sensitive(destination: &Path) -> bool {
     if is_windows_style_path(&destination_str) {
         return false;
     }
-    cli_tools_common::directory_is_case_sensitive(destination).unwrap_or(cfg!(target_os = "linux"))
+    cli_tools_common::directory_is_case_sensitive(&nearest_existing_directory(destination))
+        .unwrap_or(cfg!(target_os = "linux"))
 }
 
 /// Return whether `path` uses a Windows drive letter, UNC prefix, or extended-length prefix.

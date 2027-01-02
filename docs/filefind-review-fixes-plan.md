@@ -817,7 +817,7 @@ The rollback cannot be interrupted, and the only copy of the file is on the othe
   Fix: map the paths before the filter, in the direct backend and in the request to the daemon
   (`memory_index/search.rs`, lines 316 to 331).
 
-- [ ] **10.4** `filefind-cli: create the destination after the confirmation` (P3, traced)
+- [x] **10.4** `filefind-cli: create the destination after the confirmation` (P3, traced)
 
   `move_files` (`mover.rs`, lines 160 to 164) creates the destination directory before the prompt,
   and it stays after "n" or when every file is skipped.

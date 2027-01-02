@@ -250,6 +250,7 @@ after displaying the normal search results.
 
 - **Confirmation prompt**: A summary of the move plan is shown
   before any files are touched (file count, total size, skipped files). You must confirm with `y`.
+- **Missing destination**: The directory is created after you confirm, so a cancelled move leaves nothing behind.
 - **Same-device moves** use `fs::rename` (atomic and instant).
 - **Cross-device moves** (e.g., local drive → network share) fall back to chunked copy + size verification + delete.
   The original is only deleted after the copy is verified.
