@@ -572,7 +572,7 @@ The daemon then rebases the cached paths of that new directory onto the destinat
 and later records inside it resolve to paths that do not exist.
 A removal of a path that exists again is already left out.
 
-- [ ] **6.3** `filefind-common: leave a followed directory move out of the drain report`
+- [x] **6.3** `filefind-common: leave a followed directory move out of the drain report`
 
   Tests: the report of such a move is empty, and a daemon test shows that the cached path of the new directory stays.
   `directory_changes_are_reported_for_path_caches` keeps its result for a move of a directory that is not indexed.

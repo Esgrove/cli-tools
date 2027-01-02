@@ -7057,3 +7057,56 @@ mod test_linked_roots {
         assert_eq!(watched, [PathBuf::from(r"Q:\Link")]);
     }
 }
+
+#[cfg(test)]
+mod test_followed_directory_move {
+    use std::fs;
+
+    use cli_tools_common::test_support::TempTree;
+
+    use super::*;
+
+    #[test]
+    fn cached_path_of_a_new_directory_at_the_old_path_stays() {
+        let tree = TempTree::new();
+        // The journal followed the move from "old" to "new", and then another directory was created at "old".
+        let old = tree.path().join("old");
+        let new = tree.path().join("new");
+        fs::create_dir(&old).unwrap();
+        fs::create_dir(&new).unwrap();
+        let mut config = Config::default();
+        config.daemon.database_path = Some(tree.path().join("filefind.redb"));
+        config.daemon.paths = vec![tree.path().to_string_lossy().into_owned()];
+        let database = Arc::new(Database::open(&tree.path().join("filefind.redb")).unwrap());
+        let volume = IndexedVolume::new_walked(&tree.path().to_string_lossy(), VolumeType::Local);
+        let volume_id = database.upsert_volume(&volume).unwrap();
+        let mut daemon = Daemon::new(config.clone(), DaemonOptions::default());
+        daemon.database = Some(Arc::clone(&database));
+        daemon.ipc_state.attach_database(Arc::clone(&database), config);
+        let mut keys = Vec::new();
+        for (path, mft_reference) in [(&new, 100), (&old, 200)] {
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            let full_path = path.to_string_lossy().into_owned();
+            let entry = FileEntry::new(volume_id, name, full_path.clone(), true);
+            database.insert_file(&entry).unwrap();
+            let key = DirectoryCacheKey {
+                drive_letter: 'C',
+                mft_reference,
+            };
+            daemon.path_cache.insert(key, full_path);
+            keys.push(key);
+        }
+        daemon.reload_memory_index().unwrap();
+
+        index_queue::enqueue(
+            &database,
+            &[PathChange::moved_directory(old.clone(), new.clone())],
+            false,
+        )
+        .unwrap();
+        daemon.apply_queued_path_changes();
+
+        assert_eq!(daemon.path_cache.get(&keys[0]), Some(new.to_string_lossy().as_ref()));
+        assert_eq!(daemon.path_cache.get(&keys[1]), Some(old.to_string_lossy().as_ref()));
+    }
+}

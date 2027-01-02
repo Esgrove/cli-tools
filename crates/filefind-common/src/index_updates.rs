@@ -89,6 +89,8 @@ enum ChangeOutcome {
     NotIndexed,
     /// The removed path exists on disk again, so its entries stay.
     ExistsAgain,
+    /// The index already holds the moved directory, and the old path is another directory whose entries stay.
+    AlreadyMoved,
 }
 
 impl IndexUpdater {
@@ -184,8 +186,9 @@ impl IndexUpdater {
     /// A change that moved or removed an indexed directory is appended with the paths the index stores,
     /// which can differ from the reported paths in letter case, trailing separators, and aliased roots.
     /// Any other change reported as a directory change is appended as it was reported,
-    /// except the removal of a directory that exists again.
-    /// `removal_probe` finds those, and is shared by the batches of one drain.
+    /// except the removal of a directory that exists again, and a move that the index already holds
+    /// while another directory took the old path.
+    /// `removal_probe` finds the first of these, and is shared by the batches of one drain.
     #[must_use]
     pub(crate) fn apply_in_session_reporting_directories(
         &self,
@@ -204,7 +207,7 @@ impl IndexUpdater {
                         ChangeOutcome::Removed => report.removed += 1,
                         ChangeOutcome::Added => report.added += 1,
                         ChangeOutcome::NotIndexed => report.not_indexed += 1,
-                        ChangeOutcome::ExistsAgain => {
+                        ChangeOutcome::ExistsAgain | ChangeOutcome::AlreadyMoved => {
                             report.not_indexed += 1;
                             continue;
                         }
@@ -458,7 +461,7 @@ impl IndexUpdater {
         let reads_references = session.is_on_ntfs_volume(&resolved_to);
         if is_directory {
             if directory_move_already_observed(session, &resolved_from, Path::new(from), &resolved_to, Path::new(to)) {
-                return Ok(ChangeOutcome::NotIndexed.into());
+                return Ok(ChangeOutcome::AlreadyMoved.into());
             }
             let outcome =
                 session.reconcile_moved_directory_in_scope(&resolved_from, &resolved_to, &new_name, &self.scope)?;

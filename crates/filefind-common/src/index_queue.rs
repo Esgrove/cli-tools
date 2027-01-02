@@ -540,6 +540,26 @@ mod test_index_queue {
     }
 
     #[test]
+    fn a_directory_move_that_the_daemon_followed_is_not_reported() {
+        let index = QueueIndex::new();
+        index.index(&["old", "new"]);
+        // Another directory took the old path after the move.
+        fs::create_dir(index.path("old")).unwrap();
+        fs::create_dir(index.path("new")).unwrap();
+        enqueue(
+            &index.database(),
+            &[PathChange::moved_directory(index.path("old"), index.path("new"))],
+            false,
+        )
+        .unwrap();
+
+        let drain = drain_pending(&index.updater());
+
+        assert_eq!(index.indexed_names(), vec!["new", "old"]);
+        assert_eq!(drain.directory_changes, Vec::new());
+    }
+
+    #[test]
     fn a_queued_removal_of_a_path_that_exists_again_changes_nothing() {
         let index = QueueIndex::new();
         index.index(&["video.mp4", "show"]);
