@@ -893,7 +893,7 @@ Its `<img>` requests to `/api/search` are served too, each a scan of the index.
 
 #### 11.2 Smaller items
 
-- [ ] **11.2** `filefind-web: keep the event stream open without a shutdown signal` (P3, traced)
+- [x] **11.2** `filefind-web: keep the event stream open without a shutdown signal` (P3, traced)
 
   `AppState::with_authority` (lines 176 to 187) drops the sender of its shutdown channel,
   so `daemon_events_handler` (`routes/daemon.rs`, lines 77 to 89) ends the stream

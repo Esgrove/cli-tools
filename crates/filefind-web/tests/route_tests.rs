@@ -3,11 +3,14 @@
 mod helpers;
 
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode, header};
 use filefind_web::CSRF_HEADER_NAME;
+use http_body_util::BodyExt;
 use serde_json::json;
+use tower::ServiceExt;
 
 use helpers::{DEFAULT_TEST_HOST, TestApp, encode_query_value};
 
@@ -341,4 +344,21 @@ async fn cross_site_requests_reach_only_the_shell_page() {
         );
     }
     assert_eq!(get("/", Some("cross-site")).await, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn event_stream_of_a_router_without_a_shutdown_signal_delivers_the_status() {
+    let app = TestApp::with_daemon();
+    let request = helpers::empty_request(Method::GET, "/api/daemon/events");
+    let response = app.router.clone().oneshot(request).await.expect("router responds");
+    let mut body = response.into_body();
+
+    let frame = tokio::time::timeout(Duration::from_secs(10), body.frame())
+        .await
+        .expect("the stream sends within the timeout")
+        .expect("the stream stays open")
+        .expect("the frame has no error");
+
+    let data = frame.into_data().expect("the frame holds data");
+    assert!(data.starts_with(b"event: status"), "{data:?}");
 }

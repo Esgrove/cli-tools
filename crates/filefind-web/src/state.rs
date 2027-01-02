@@ -54,6 +54,8 @@ pub struct AppState {
     pub sse_poll_interval: Duration,
     /// Optional shutdown signal closing active SSE streams cleanly during server shutdown.
     pub shutdown_rx: watch::Receiver<bool>,
+    /// Sender of the signal of a state that no server shuts down, kept so that its channel stays open.
+    pub idle_shutdown_tx: Option<Arc<watch::Sender<bool>>>,
 }
 
 /// Axum extractor enforcing valid `X-Filefind-Token` CSRF and trusted `Origin` headers on `POST` routes.
@@ -176,7 +178,7 @@ impl AppState {
         trusted_authority: TrustedAuthority,
     ) -> Self {
         let mappings = build_path_mappings(&[], manual_mappings);
-        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
         Self {
             source,
             csrf_token: Arc::from(generate_csrf_token()),
@@ -186,6 +188,7 @@ impl AppState {
             trusted_authority: Arc::new(trusted_authority),
             sse_poll_interval: DEFAULT_SSE_POLL_INTERVAL,
             shutdown_rx,
+            idle_shutdown_tx: Some(Arc::new(shutdown_tx)),
         }
     }
 
@@ -200,6 +203,7 @@ impl AppState {
     #[must_use]
     pub fn with_shutdown(mut self, shutdown_rx: watch::Receiver<bool>) -> Self {
         self.shutdown_rx = shutdown_rx;
+        self.idle_shutdown_tx = None;
         self
     }
 
