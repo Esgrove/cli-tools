@@ -67,7 +67,7 @@ which follows the link.
 The trigger is a copy, or a move across volumes, with `verify = "hash"`, which is the default.
 The file is reported as failed and its source stays.
 
-- [ ] **1.1** `filemove: test copying symbolic links with hash verification`
+- [x] **1.1** `filemove: test copying symbolic links with hash verification`
 
   Add the tests to the unit tests of `transfer.rs`, with `SystemBackend::default()` instead of `FaultyBackend`,
   since the defect is in the system backend.

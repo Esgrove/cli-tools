@@ -1217,6 +1217,81 @@ mod test_transfer_file {
         assert_eq!(tree.files(), ["to/clip.mkv"]);
     }
 
+    /// Transfer a link as a copy and as a move, and return the tree of each with the path of its target.
+    ///
+    /// The plan rules out a rename, as it does for a move across volumes.
+    /// Returns nothing when the process may not create links.
+    fn transfer_link(link_target: &str) -> Vec<(Operation, TempTree, PathBuf)> {
+        let mut transferred = Vec::new();
+        for operation in [Operation::Copy, Operation::Move] {
+            let tree = TempTree::with_entries(&["real/inner.txt", "from/", "to/"]);
+            tree.file_with("real/clip.mkv", "contents");
+            let Some(source) = tree.try_symlink(link_target, "from/link") else {
+                return Vec::new();
+            };
+            let metadata = fs::symlink_metadata(&source).unwrap();
+            let file = PlannedFile {
+                size: metadata.len(),
+                modified: metadata.modified().ok(),
+                source,
+                target: tree.join("to/link"),
+                can_rename: false,
+                duplicate: false,
+            };
+
+            let done = run(&file, operation, &SystemBackend::default());
+
+            assert_eq!(
+                done.result.outcome,
+                FileOutcome::Copied { verified: false },
+                "{operation}"
+            );
+            assert_eq!(
+                fs::symlink_metadata(&file.source).is_ok(),
+                operation == Operation::Copy,
+                "{operation}"
+            );
+            let names: Vec<_> = fs::read_dir(tree.join("to"))
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect();
+            assert_eq!(names, ["link"], "{operation}");
+            assert_eq!(tree.read("real/clip.mkv"), "contents", "{operation}");
+            assert!(tree.exists("real/inner.txt"), "{operation}");
+            transferred.push((operation, tree, file.target));
+        }
+        transferred
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_a_directory_stays_a_link_with_hash_verification() {
+        for (operation, _tree, target) in transfer_link("real") {
+            assert_eq!(fs::read_link(target).unwrap(), Path::new("../real"), "{operation}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_dangling_link_stays_a_link_with_hash_verification() {
+        for (operation, _tree, target) in transfer_link("gone.mkv") {
+            assert_eq!(fs::read_link(target).unwrap(), Path::new("../gone.mkv"), "{operation}");
+        }
+    }
+
+    #[test]
+    fn a_link_to_a_file_is_transferred_with_hash_verification() {
+        for (operation, tree, target) in transfer_link("real/clip.mkv") {
+            assert_eq!(tree.read("to/link"), "contents", "{operation}");
+            // Windows copies the file behind the link, since creating links needs extra privileges there.
+            assert_eq!(
+                fs::symlink_metadata(target).unwrap().is_symlink(),
+                cfg!(unix),
+                "{operation}"
+            );
+        }
+    }
+
     #[test]
     fn a_duplicate_never_replaces_the_first_file() {
         let tree = TempTree::new();

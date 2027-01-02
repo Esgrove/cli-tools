@@ -1356,6 +1356,21 @@ mod test_run_job {
         assert!(!tree.exists("from"));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_link_is_copied_as_a_link() {
+        let tree = TempTree::with_entries(&["real/a.txt", "from/b.txt"]);
+        tree.symlink("real", "from/link");
+        let setup = Setup::new(|_| Ok(()));
+        let summary = setup.run_with(&job(&tree, Operation::Copy), &SystemBackend::default());
+        assert_eq!(summary.problems, []);
+        assert_eq!(
+            fs::read_link(tree.join("to/from/link")).unwrap(),
+            fs::read_link(tree.join("from/link")).unwrap()
+        );
+        assert!(tree.exists("to/from/b.txt"));
+    }
+
     #[test]
     fn the_computer_stays_awake_until_the_job_ends() {
         for (error, expected) in [
