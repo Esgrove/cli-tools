@@ -984,7 +984,7 @@ Its `<img>` requests to `/api/search` are served too, each a scan of the index.
 
 Both items concern other accounts and other programs on the same computer.
 
-- [ ] **14.1** `common: keep interactive users from creating instances of a pipe` (P2 with several users, hypothesis)
+- [x] **14.1** `common: keep interactive users from creating instances of a pipe` (P2 with several users, hypothesis)
 
   `IpcAccess::InteractiveUsers` in [server.rs](../crates/common/src/ipc/server.rs) (line 296)
   grants `GRGW` to interactive users.

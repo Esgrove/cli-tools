@@ -37,6 +37,8 @@ use windows_sys::Win32::System::Pipes::{
 
 use super::IpcStream;
 #[cfg(windows)]
+use super::client::open_pipe;
+#[cfg(windows)]
 use crate::utils::null_terminated;
 
 /// Delay between two attempts to create the next pipe instance after a failure.
@@ -243,7 +245,12 @@ impl IpcListener {
 impl PipeSecurity {
     /// Build the security descriptor that allows `access`.
     fn new(access: IpcAccess) -> Result<Self> {
-        let sddl = null_terminated(access.sddl().encode_utf16());
+        Self::from_sddl(access.sddl())
+    }
+
+    /// Build the security descriptor that `sddl` describes.
+    fn from_sddl(sddl: &str) -> Result<Self> {
+        let sddl = null_terminated(sddl.encode_utf16());
         let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
         // SAFETY: The SDDL is a NUL terminated wide string, and the allocated descriptor is freed in `drop`.
         #[expect(unsafe_code, reason = "building a security descriptor through the Win32 API")]
@@ -290,10 +297,13 @@ unsafe impl Send for PipeSecurity {}
 
 impl IpcAccess {
     /// Access rules of the pipe in the security descriptor definition language.
+    ///
+    /// Interactive users get the rights that [`open_pipe`] asks for, and not generic write,
+    /// which would let another account serve clients on an instance of its own.
     #[cfg(windows)]
     const fn sddl(self) -> &'static str {
         match self {
-            Self::InteractiveUsers => "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;OW)(A;;GRGW;;;IU)",
+            Self::InteractiveUsers => "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;OW)(A;;0x12019b;;;IU)",
             Self::Owner => "D:P(A;;GA;;;SY)(A;;GA;;;OW)",
         }
     }
@@ -303,9 +313,10 @@ impl IpcAccess {
 ///
 /// Does nothing where a listener looks at the flag by itself.
 pub fn wake_listener(path: &Path) {
-    if cfg!(windows) {
-        drop(std::fs::File::options().read(true).write(true).open(path));
-    }
+    #[cfg(windows)]
+    drop(open_pipe(path, 0));
+    #[cfg(not(windows))]
+    let _ = path;
 }
 
 /// Serve one connected client on its own thread, and close its pipe instance after it took its answer.
@@ -709,5 +720,88 @@ mod test_unix_socket_ownership {
             shutdown.store(true, Ordering::Relaxed);
         });
         assert!(!socket_path.exists());
+    }
+}
+
+#[cfg(all(test, windows))]
+mod test_pipe_access {
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertSecurityDescriptorToStringSecurityDescriptorW, GetSecurityInfo, SE_KERNEL_OBJECT,
+    };
+    use windows_sys::Win32::Security::DACL_SECURITY_INFORMATION;
+
+    use super::*;
+    use crate::ipc::connect;
+
+    /// The right to create another instance of a pipe, `FILE_CREATE_PIPE_INSTANCE`.
+    const CREATE_PIPE_INSTANCE: u32 = 0x4;
+
+    fn pipe_path(name: &str) -> PathBuf {
+        PathBuf::from(format!(r"\\.\pipe\cli-tools-test-access-{}-{name}", std::process::id()))
+    }
+
+    /// Read the access rules back from a pipe handle.
+    #[expect(unsafe_code, reason = "reading a security descriptor through the Win32 API")]
+    fn stored_sddl(pipe: &IpcStream) -> String {
+        let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+        let mut text: *mut u16 = std::ptr::null_mut();
+        let mut length = 0_u32;
+        // SAFETY: The handle is open, and both allocations are freed once after the text was copied.
+        unsafe {
+            let status = GetSecurityInfo(
+                pipe.as_raw_handle(),
+                SE_KERNEL_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &raw mut descriptor,
+            );
+            assert_eq!(status, 0);
+            let converted = ConvertSecurityDescriptorToStringSecurityDescriptorW(
+                descriptor,
+                SDDL_REVISION_1,
+                DACL_SECURITY_INFORMATION,
+                &raw mut text,
+                &raw mut length,
+            );
+            assert_ne!(converted, 0);
+            let units = std::slice::from_raw_parts(text, length as usize);
+            let sddl = String::from_utf16_lossy(units);
+            LocalFree(text.cast());
+            LocalFree(descriptor);
+            sddl.trim_end_matches('\0').to_string()
+        }
+    }
+
+    #[test]
+    fn interactive_users_get_no_right_to_create_an_instance() {
+        let security = PipeSecurity::new(IpcAccess::InteractiveUsers).unwrap();
+        let pipe = create_pipe_instance(&pipe_path("stored"), &security, true).unwrap();
+
+        let sddl = stored_sddl(&pipe);
+
+        let rule = sddl.split(['(', ')']).find(|rule| rule.ends_with(";;;IU")).unwrap();
+        let rights = rule.split(';').nth(2).unwrap();
+        let mask = u32::from_str_radix(rights.trim_start_matches("0x"), 16)
+            .unwrap_or_else(|_| panic!("the rights should be a mask: {sddl}"));
+        assert_eq!(mask, 0x0012_019B, "{sddl}");
+        assert_eq!(mask & CREATE_PIPE_INSTANCE, 0, "{sddl}");
+    }
+
+    #[test]
+    fn a_client_with_only_the_rights_of_interactive_users_connects_and_creates_no_instance() {
+        // The rule of interactive users alone, for everyone, since this process also owns the pipe.
+        let sddl = IpcAccess::InteractiveUsers.sddl();
+        let rule = sddl.rsplit('(').next().unwrap().replace("IU", "WD");
+        let security = PipeSecurity::from_sddl(&format!("D:P({rule}")).unwrap();
+        let path = pipe_path("limited");
+        let server = create_pipe_instance(&path, &security, true).unwrap();
+
+        assert!(create_pipe_instance(&path, &security, false).is_err());
+        let client = connect(&path, Duration::from_secs(5)).unwrap();
+        crate::ipc::write_message(&mut &client, b"hello").unwrap();
+        assert_eq!(crate::ipc::read_message(&mut &server).unwrap(), b"hello");
     }
 }

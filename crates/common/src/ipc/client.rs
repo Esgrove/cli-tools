@@ -44,6 +44,12 @@ const PIPE_BUSY_MAX_WAIT: Duration = Duration::from_millis(250);
 #[cfg(windows)]
 const PIPE_BUSY_RETRY_DELAY: Duration = Duration::from_millis(25);
 
+/// Rights a client opens a pipe with, generic read and write without the right to create an instance.
+///
+/// Generic write includes that right, and a server that grants this mask alone would refuse it.
+#[cfg(windows)]
+pub(super) const PIPE_CLIENT_ACCESS: u32 = 0x0012_019B;
+
 /// Connect to the server at `path`, waiting up to `max_wait` while every instance of its pipe is busy.
 ///
 /// # Errors
@@ -55,13 +61,7 @@ pub fn connect(path: &Path, max_wait: Duration) -> io::Result<IpcStream> {
     // Retry transiently busy pipe instances during server turnover.
     open_with_pipe_busy_retry(
         max_wait,
-        || {
-            OpenOptions::new()
-                .read(true)
-                .write(true)
-                .custom_flags(FILE_FLAG_OVERLAPPED)
-                .open(path)
-        },
+        || open_pipe(path, FILE_FLAG_OVERLAPPED),
         |wait_duration| wait_for_named_pipe(path, wait_duration),
     )
 }
@@ -120,6 +120,15 @@ pub fn exchange<T: Send + 'static>(
     stream.set_read_timeout(Some(timeout))?;
     stream.set_write_timeout(Some(timeout))?;
     exchange(&stream)
+}
+
+/// Open the pipe at `path` once with [`PIPE_CLIENT_ACCESS`].
+#[cfg(windows)]
+pub(super) fn open_pipe(path: &Path, flags: u32) -> io::Result<IpcStream> {
+    OpenOptions::new()
+        .access_mode(PIPE_CLIENT_ACCESS)
+        .custom_flags(flags)
+        .open(path)
 }
 
 /// Return whether `error` is a Windows `ERROR_PIPE_BUSY` (`231`) error.
