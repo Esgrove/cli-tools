@@ -212,7 +212,7 @@ Update `crates/filemove-gui/README.md` in the task that changes keys or adds a w
   Test first: two jobs that each ask. Tick the box and answer for the first.
   The box of the second is not ticked, and its answer has `apply_to_all` false.
 
-- [ ] **4.2** `filemove-gui: show the whole state of a file`
+- [x] **4.2** `filemove-gui: show the whole state of a file`
 
   The State column of the file table is 200 pixels wide and its cells truncate without a tooltip
   (`file_table.rs`, `COLUMNS` and `render_td`), so the reason of a failed or skipped file cannot be read.

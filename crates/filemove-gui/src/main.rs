@@ -31,6 +31,7 @@ mod speed_graph;
 mod taskbar;
 #[cfg(test)]
 mod test_helpers;
+mod text_tooltip;
 mod theme;
 mod window_state;
 #[cfg(test)]

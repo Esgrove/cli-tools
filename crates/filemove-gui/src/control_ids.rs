@@ -56,6 +56,12 @@ pub const FILES: &str = "job-files";
 /// Shows only the files with a problem.
 pub const ONLY_PROBLEMS: &str = "files-only-problems";
 
+/// Copies the files with a problem as text.
+pub const COPY_PROBLEMS: &str = "files-copy-problems";
+
+/// The tooltip with a text that is cut off.
+pub const WHOLE_TEXT: &str = "whole-text";
+
 /// Leaves a file out of a job, followed by its row.
 pub const REMOVE_FILE: &str = "file-remove";
 

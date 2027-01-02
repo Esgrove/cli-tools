@@ -7,10 +7,13 @@
 
 use std::num::NonZeroUsize;
 use std::rc::Rc;
+use std::time::Duration;
 
 use cli_tools_common::load_user_config_section_at;
 use cli_tools_filemove::config::{CONFIG_SECTION, CloseButton, FilemoveConfig};
-use cli_tools_filemove::{DriveType, JobCommand, JobId, JobState, VerifyMode, WaitReason, WindowRequest};
+use cli_tools_filemove::{
+    DriveType, FileOutcome, JobCommand, JobFileState, JobId, JobState, VerifyMode, WaitReason, WindowRequest,
+};
 #[cfg(windows)]
 use cli_tools_filemove::{config::BypassKey, explorer::ExplorerScope, test_support::TemporaryExplorer};
 use gpui_kit::component::WindowExt as _;
@@ -19,13 +22,16 @@ use gpui_kit::{AppContext as _, ElementId, TestAppContext, Window, px, size};
 
 use crate::closing::QUIT_KEYS;
 use crate::control_ids::{
-    ANSWER_OVERWRITE, ANSWER_SKIP, APPLY_TO_ALL, COPY_SELECTION, DRIVE_TYPE, FILES, HANDLE, JOB_ROW, MAX_JOBS,
-    MOVE_SELECTION, NEVER_ASK, ONLY_PROBLEMS, PAUSE, QUIT_NOW, REMOVE, REMOVE_FILE, RESUME, RETRY, SETTINGS, STOP,
-    UNATTENDED, VERIFICATION, VERIFY, file_cell, limit_control, of_job,
+    ANSWER_OVERWRITE, ANSWER_SKIP, APPLY_TO_ALL, COPY_PROBLEMS, COPY_SELECTION, DRIVE_TYPE, FILES, HANDLE, JOB_ROW,
+    MAX_JOBS, MOVE_SELECTION, NEVER_ASK, ONLY_PROBLEMS, PAUSE, QUIT_NOW, REMOVE, REMOVE_FILE, RESUME, RETRY, SETTINGS,
+    STOP, UNATTENDED, VERIFICATION, VERIFY, WHOLE_TEXT, file_cell, limit_control, of_job,
 };
 #[cfg(windows)]
 use crate::control_ids::{BYPASS_KEY, EXPLORER};
 use crate::test_helpers::{CONFIG_FILE, Fixture};
+
+/// Longer than the pointer has to rest before a tooltip shows.
+const TOOLTIP_DELAY: Duration = Duration::from_secs(1);
 
 /// The button of a question that says yes, whose id gpui-kit chooses.
 const CONFIRM: &str = "ok";
@@ -304,6 +310,37 @@ async fn the_file_list_can_show_only_the_problems(cx: &mut TestAppContext) {
         window.click(of_job(FILES, id), cx);
     });
     fixture.drive(cx, |window, _| assert_eq!(cell(window, 0, 0), None));
+}
+
+#[gpui_kit::test]
+async fn the_reason_of_a_failed_file_is_shown_and_copied(cx: &mut TestAppContext) {
+    let fixture = Fixture::new(cx);
+    fixture.tree.dir("to/two.txt");
+    let id = fixture.copy(&["one.txt", "two.txt"]);
+    fixture.wait_for_state(cx, id, JobState::Finished).await;
+    fixture.drive(cx, |window, cx| window.click(of_job(FILES, id), cx));
+    fixture.drive(cx, |window, cx| window.click(of_job(ONLY_PROBLEMS, id), cx));
+    let problem = fixture.queue.problem_files(id).unwrap().remove(0);
+    let JobFileState::Done(FileOutcome::Failed(reason)) = problem.state else {
+        panic!("{:?}", problem.state);
+    };
+
+    fixture.drive(cx, |window, cx| window.hover(file_cell(0, 2), cx));
+    cx.executor().advance_clock(TOOLTIP_DELAY);
+    cx.run_until_parked();
+    let tooltip = fixture.drive(cx, |window, cx| {
+        window.render_frame(cx);
+        window.find(WHOLE_TEXT).label().map(ToString::to_string)
+    });
+    assert_eq!(tooltip, Some(format!("Failed: {reason}")));
+
+    fixture.drive(cx, |window, cx| window.click(of_job(COPY_PROBLEMS, id), cx));
+    let copied = cx.read_from_clipboard().and_then(|item| item.text()).unwrap();
+    assert!(
+        copied.starts_with(&format!("{}\tFailed\t", problem.source.display())),
+        "{copied}"
+    );
+    assert_eq!(copied.lines().count(), 1);
 }
 
 #[gpui_kit::test]

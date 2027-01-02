@@ -14,13 +14,14 @@ use gpui_kit::component::table::{Column, DataTable, TableDelegate, TableState};
 use gpui_kit::component::{ActiveTheme as _, IconName, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Context, Div, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
-    Pixels, SharedString, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, WeakEntity, Window, div,
-    px,
+    AnyElement, App, AppContext as _, ClipboardItem, Context, Div, Entity, InteractiveElement as _, IntoElement,
+    ParentElement as _, Pixels, SharedString, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _,
+    WeakEntity, Window, div, px,
 };
 
 use crate::app::AppView;
-use crate::control_ids::{ONLY_PROBLEMS, REMOVE_FILE, file_cell, of_job};
+use crate::control_ids::{COPY_PROBLEMS, ONLY_PROBLEMS, REMOVE_FILE, file_cell, of_job};
+use crate::text_tooltip::whole_text;
 use crate::theme::{color, palette};
 
 /// Height of the table.
@@ -146,6 +147,7 @@ impl FileTable {
         let delegate = self.state.read(cx).delegate();
         let is_started = matches!(delegate.rows, FileRows::Started { .. });
         let state = self.state.clone();
+        let (queue, job) = (delegate.queue.clone(), self.job);
         div()
             .relative()
             .flex()
@@ -155,19 +157,39 @@ impl FileTable {
             .pb_3()
             .when(is_started, |table| {
                 table.child(
-                    Checkbox::new(of_job(ONLY_PROBLEMS, self.job))
-                        .label("Only failed and skipped files")
-                        .checked(delegate.only_problems)
-                        .xsmall()
-                        .on_change(move |is_on, _, cx| {
-                            state.update(cx, |table, cx| {
-                                let delegate = table.delegate_mut();
-                                delegate.only_problems = *is_on;
-                                delegate.revision = None;
-                                delegate.read_changes();
-                                table.refresh(cx);
-                            });
-                        }),
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            Checkbox::new(of_job(ONLY_PROBLEMS, self.job))
+                                .label("Only failed and skipped files")
+                                .checked(delegate.only_problems)
+                                .xsmall()
+                                .on_change(move |is_on, _, cx| {
+                                    state.update(cx, |table, cx| {
+                                        let delegate = table.delegate_mut();
+                                        delegate.only_problems = *is_on;
+                                        delegate.revision = None;
+                                        delegate.read_changes();
+                                        table.refresh(cx);
+                                    });
+                                }),
+                        )
+                        .child(
+                            Button::new(of_job(COPY_PROBLEMS, self.job))
+                                .icon(IconName::Copy)
+                                .tooltip("Copy the failed and skipped files with their reasons")
+                                .accessibility_label("Copy the failed and skipped files with their reasons")
+                                .ghost()
+                                .xsmall()
+                                .on_click(move |_, _, cx| {
+                                    let problems = queue.problem_files(job).unwrap_or_default();
+                                    if !problems.is_empty() {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(describe_problems(&problems)));
+                                    }
+                                }),
+                        ),
                 )
             })
             .child(
@@ -330,6 +352,7 @@ impl TableDelegate for FileDelegate {
             .aria_label(text.clone())
             .test_support()
             .truncate()
+            .when(!text.is_empty(), |cell| cell.tooltip(whole_text(text.clone())))
             .when(*column == FileColumn::State && self.is_problem(row), |cell| {
                 cell.text_color(color(palette(cx).warning))
             })
@@ -373,6 +396,23 @@ impl FileDelegate {
     }
 }
 
+/// One line per file with its source, its state, and the reason, separated by tabs.
+fn describe_problems(files: &[JobFile]) -> String {
+    files
+        .iter()
+        .filter_map(|file| {
+            let (state, reason) = match &file.state {
+                JobFileState::Done(FileOutcome::Failed(reason)) => ("Failed", reason),
+                JobFileState::Done(FileOutcome::Skipped(reason)) => ("Skipped", reason),
+                _ => return None,
+            };
+            // A message of the system can have several lines.
+            let reason = reason.split_whitespace().collect::<Vec<_>>().join(" ");
+            Some(format!("{}\t{state}\t{reason}\n", file.source.display()))
+        })
+        .collect()
+}
+
 /// The state of a file in a few words.
 fn describe_state(state: &JobFileState) -> String {
     match state {
@@ -385,5 +425,34 @@ fn describe_state(state: &JobFileState) -> String {
         JobFileState::Done(FileOutcome::Renamed) => "Moved".to_string(),
         JobFileState::Done(FileOutcome::Skipped(reason)) => format!("Skipped: {reason}"),
         JobFileState::Done(FileOutcome::Failed(reason)) => format!("Failed: {reason}"),
+    }
+}
+
+#[cfg(test)]
+mod test_describe_problems {
+    use std::path::PathBuf;
+
+    use super::*;
+
+    fn file(name: &str, outcome: FileOutcome) -> JobFile {
+        JobFile {
+            source: PathBuf::from(name),
+            target: PathBuf::from("to").join(name),
+            size: 1,
+            state: JobFileState::Done(outcome),
+        }
+    }
+
+    #[test]
+    fn every_problem_is_one_line() {
+        let files = [
+            file("one.mkv", FileOutcome::Failed("no space\r\nleft".to_string())),
+            file("two.mkv", FileOutcome::Copied { verified: true }),
+            file("three.mkv", FileOutcome::Skipped("the target exists".to_string())),
+        ];
+        assert_eq!(
+            describe_problems(&files),
+            "one.mkv\tFailed\tno space left\nthree.mkv\tSkipped\tthe target exists\n"
+        );
     }
 }

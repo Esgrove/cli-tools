@@ -28,6 +28,7 @@ See the root `AGENTS.md` for the general workspace rules, and `/update-gpui-kit`
 - `control_ids.rs` - The ids of the controls, shared by the views and the tests
 - `test_helpers.rs` - `Fixture`, a window with a real queue on temporary files
 - `window_tests.rs` - Tests that drive the window
+- `text_tooltip.rs` - The tooltip with the whole text of something that is cut off
 - `theme.rs` - The gpui-kit themes, made from `cli_tools_web::palette`
 - `build.rs` - The icon and version information of the Windows executable
 
