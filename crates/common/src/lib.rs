@@ -91,8 +91,8 @@ pub use unix_time::{system_time_to_unix_nanos, system_time_to_unix_seconds, unix
 pub use utils::{
     NameFilter, WalkOptions, collect_entries, command_exists, count_files, data_dir, data_file_path, detach_process,
     file_name_problem, find_command, find_command_in, glob_to_regex, leading_whitespace, normalize_extensions,
-    original_end_for_lowercase_prefix, starts_with_ignore_case, strings_from, strip_ansi_codes, unique_in_order,
-    windows_file_name_problem,
+    original_end_for_lowercase_prefix, replace_control_characters, starts_with_ignore_case, strings_from,
+    strip_ansi_codes, unique_in_order, windows_file_name_problem,
 };
 
 use std::sync::LazyLock;

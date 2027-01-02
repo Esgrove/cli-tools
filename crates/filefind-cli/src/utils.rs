@@ -1,5 +1,6 @@
 //! Match highlighting, path accessibility checks, and directory size helpers for `filefind`.
 
+use cli_tools_common::replace_control_characters;
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -38,7 +39,7 @@ impl HighlightPatterns {
         }
     }
 
-    /// Highlight every pattern within the given text, ignoring case.
+    /// Highlight every pattern within the given text, ignoring case, and replace its control characters.
     ///
     /// Finds all matches for all patterns, merges overlapping ranges, and highlights them.
     /// Returns a borrowed `Cow` if no matches are found,
@@ -62,10 +63,11 @@ impl HighlightPatterns {
     /// assert!(matches!(result, Cow::Owned(_)));
     /// ```
     pub fn highlight<'a>(&self, text: &'a str) -> Cow<'a, str> {
-        if self.lowercase_patterns.is_empty() {
-            return Cow::Borrowed(text);
+        match replace_control_characters(text) {
+            Cow::Borrowed(text) if self.lowercase_patterns.is_empty() => Cow::Borrowed(text),
+            Cow::Borrowed(text) => highlight_lowercase_patterns(text, &self.lowercase_patterns),
+            Cow::Owned(text) => Cow::Owned(highlight_lowercase_patterns(&text, &self.lowercase_patterns).into_owned()),
         }
-        highlight_lowercase_patterns(text, &self.lowercase_patterns)
     }
 }
 

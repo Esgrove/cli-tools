@@ -5,6 +5,7 @@
 //! the name filter and the directory walk of the tools that collect files,
 //! the checks of file names, and the lookup of executables on `PATH`.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::env;
 use std::ffi::OsStr;
@@ -373,6 +374,41 @@ pub fn strip_ansi_codes(text: &str) -> String {
         }
     }
     cleaned
+}
+
+/// Replace the control characters of `text` with visible symbols, so that a printed name cannot move the cursor,
+/// end a terminal hyperlink, or start an escape sequence of its own.
+///
+/// Returns the text borrowed when it has none.
+///
+/// # Examples
+///
+/// ```
+/// use cli_tools_common::replace_control_characters;
+///
+/// assert_eq!(replace_control_characters("plain name"), "plain name");
+/// assert_eq!(replace_control_characters("two\nlines"), "two\u{240A}lines");
+/// ```
+#[must_use]
+pub fn replace_control_characters(text: &str) -> Cow<'_, str> {
+    /// Code point of the symbol for NUL, followed by those of the other characters below the space.
+    const CONTROL_PICTURES_START: u32 = 0x2400;
+    /// Symbol for the delete character.
+    const DELETE_SYMBOL: char = '\u{2421}';
+
+    if !text.chars().any(char::is_control) {
+        return Cow::Borrowed(text);
+    }
+    text.chars()
+        .map(|character| match character {
+            '\0'..='\x1f' => {
+                char::from_u32(CONTROL_PICTURES_START + u32::from(character)).unwrap_or(char::REPLACEMENT_CHARACTER)
+            }
+            '\x7f' => DELETE_SYMBOL,
+            _ if character.is_control() => char::REPLACEMENT_CHARACTER,
+            _ => character,
+        })
+        .collect()
 }
 
 /// Collect regular files or directories under `root` without following symlinks.
@@ -1395,5 +1431,29 @@ mod test_file_name_problems {
         };
         assert_eq!(file_name_problem("Show."), expected);
         assert_eq!(file_name_problem("a:b").is_some(), cfg!(windows));
+    }
+}
+
+#[cfg(test)]
+mod test_replace_control_characters {
+    use super::*;
+
+    #[test]
+    fn control_characters_become_visible_symbols() {
+        for (text, expected) in [
+            ("\x1b[31mred", "\u{241B}[31mred"),
+            ("bell\x07", "bell\u{2407}"),
+            ("two\r\nlines", "two\u{240D}\u{240A}lines"),
+            ("\0\x7f\u{9b}", "\u{2400}\u{2421}\u{FFFD}"),
+        ] {
+            assert_eq!(replace_control_characters(text), expected);
+        }
+    }
+
+    #[test]
+    fn other_text_is_borrowed() {
+        for text in ["", "plain name.txt", "Ääni \u{1F3B5}\u{200D}.mp3"] {
+            assert!(matches!(replace_control_characters(text), Cow::Borrowed(same) if same == text));
+        }
     }
 }

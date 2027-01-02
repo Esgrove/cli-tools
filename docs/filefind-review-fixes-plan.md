@@ -840,7 +840,7 @@ The rollback cannot be interrupted, and the only copy of the file is on the othe
   Replace the block with the output of `cargo run --bin filefind -- -h`, and add the options of `web`.
   A documentation task, so it has no test.
 
-- [ ] **10.7** `common: replace control characters in printed names` (P3, traced for the output path)
+- [x] **10.7** `common: replace control characters in printed names` (P3, traced for the output path)
 
   `Hyperlinker::wrap` (`hyperlink.rs`, lines 114 to 123) and the display code print names as they are.
   A name with ESC or BEL can end the link early and write its own sequences.

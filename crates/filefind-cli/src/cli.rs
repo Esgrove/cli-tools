@@ -11,7 +11,7 @@ use anyhow::{Result, bail};
 use colored::Colorize;
 use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
 
-use cli_tools_common::{format_number, format_size, print_error};
+use cli_tools_common::{format_number, format_size, print_error, replace_control_characters};
 use filefind_common::config::OutputFormat;
 use filefind_common::types::FileEntry;
 use filefind_common::{DuplicateMatch, DuplicateOptions, IndexedVolume, VolumeStats};
@@ -487,13 +487,14 @@ fn write_duplicate_groups(
             writeln!(output)?;
         }
         let header = label.header(key, files);
+        let header = replace_control_characters(&header);
         writeln!(output, "{}", format!("{header} ({})", files.len()).magenta().bold())?;
         for file in files {
             writeln!(
                 output,
                 "  {:>10}  {}",
                 format_size(file.size),
-                hyperlinks.wrap(&file.full_path, &file.full_path)
+                hyperlinks.wrap(&file.full_path, &replace_control_characters(&file.full_path))
             )?;
         }
     }
@@ -538,7 +539,11 @@ fn display_grouped_output(
         let file_counts = DirectoryFileCounts::new(files);
         for directory in directories {
             if !utils::check_directory_exists(&directory.full_path) {
-                writeln!(output, "{}", directory.full_path.red().bold())?;
+                writeln!(
+                    output,
+                    "{}",
+                    replace_control_characters(&directory.full_path).red().bold()
+                )?;
                 continue;
             }
 
@@ -547,10 +552,16 @@ fn display_grouped_output(
                 format!("{} ({file_count})", highlight_patterns.highlight(&directory.full_path))
             } else if utils::is_directory_empty_on_disk(&directory.full_path) {
                 // Truly empty folder on disk: print in bold yellow (no highlight to avoid mixed colors)
-                format!("{} (empty)", directory.full_path).bold().yellow().to_string()
+                format!("{} (empty)", replace_control_characters(&directory.full_path))
+                    .bold()
+                    .yellow()
+                    .to_string()
             } else {
                 // Directory has files but none match the search: print in magenta (no highlight to avoid mixed colors)
-                directory.full_path.bold().magenta().to_string()
+                replace_control_characters(&directory.full_path)
+                    .bold()
+                    .magenta()
+                    .to_string()
             };
             writeln!(output, "{}", config.hyperlinks.wrap(&directory.full_path, &text))?;
         }
@@ -582,14 +593,18 @@ fn display_grouped(
     let file_counts = DirectoryFileCounts::new(files);
     for directory in directories {
         if !utils::check_directory_exists(&directory.full_path) {
-            writeln!(output, "{}", directory.full_path.red().bold())?;
+            writeln!(
+                output,
+                "{}",
+                replace_control_characters(&directory.full_path).red().bold()
+            )?;
             writeln!(output)?;
             continue;
         }
 
         let file_count = file_counts.get(&directory.full_path);
         if let Some(dir_files) = files_by_dir.get(&directory.full_path) {
-            let header = format!("{} ({file_count})", directory.full_path)
+            let header = format!("{} ({file_count})", replace_control_characters(&directory.full_path))
                 .bold()
                 .magenta()
                 .to_string();
@@ -604,11 +619,17 @@ fn display_grouped(
             }
         } else if utils::is_directory_empty_on_disk(&directory.full_path) {
             // Truly empty folder on disk: print in bold yellow
-            let header = format!("{} (empty)", directory.full_path).bold().yellow().to_string();
+            let header = format!("{} (empty)", replace_control_characters(&directory.full_path))
+                .bold()
+                .yellow()
+                .to_string();
             writeln!(output, "{}", config.hyperlinks.wrap(&directory.full_path, &header))?;
         } else {
             // Directory has files but none match the search: print in magenta
-            let header = directory.full_path.bold().magenta().to_string();
+            let header = replace_control_characters(&directory.full_path)
+                .bold()
+                .magenta()
+                .to_string();
             writeln!(output, "{}", config.hyperlinks.wrap(&directory.full_path, &header))?;
         }
         writeln!(output)?;
@@ -623,7 +644,10 @@ fn display_grouped(
     for dir_path in other_dirs {
         if let Some(dir_files) = files_by_dir.get(dir_path) {
             let file_count = dir_files.len();
-            let header = format!("{dir_path} ({file_count})").bold().magenta().to_string();
+            let header = format!("{} ({file_count})", replace_control_characters(dir_path))
+                .bold()
+                .magenta()
+                .to_string();
             writeln!(output, "{}", config.hyperlinks.wrap(dir_path, &header))?;
             for file in dir_files.iter().take(config.files_per_dir) {
                 let text = highlight_patterns.highlight(&file.name);
@@ -656,12 +680,12 @@ fn display_name(
     } else if config.directories_only {
         for directory in directories {
             if !utils::check_directory_exists(&directory.full_path) {
-                writeln!(output, "{}", directory.name.red().bold())?;
+                writeln!(output, "{}", replace_control_characters(&directory.name).red().bold())?;
                 continue;
             }
 
             let text = if utils::is_directory_empty_on_disk(&directory.full_path) {
-                directory.name.yellow().to_string()
+                replace_control_characters(&directory.name).yellow().to_string()
             } else {
                 highlight_patterns.highlight(&directory.name).into_owned()
             };
@@ -670,14 +694,14 @@ fn display_name(
     } else {
         for directory in directories {
             if !utils::check_directory_exists(&directory.full_path) {
-                writeln!(output, "{}", directory.name.red().bold())?;
+                writeln!(output, "{}", replace_control_characters(&directory.name).red().bold())?;
                 continue;
             }
 
             let text = if utils::is_directory_empty_on_disk(&directory.full_path) {
-                directory.name.yellow().to_string()
+                replace_control_characters(&directory.name).yellow().to_string()
             } else {
-                directory.name.cyan().to_string()
+                replace_control_characters(&directory.name).cyan().to_string()
             };
             writeln!(output, "{}", config.hyperlinks.wrap(&directory.full_path, &text))?;
         }
@@ -705,13 +729,17 @@ fn display_list(
     } else if config.directories_only {
         for directory in directories {
             if !utils::check_directory_exists(&directory.full_path) {
-                writeln!(output, "{}", directory.full_path.red().bold())?;
+                writeln!(
+                    output,
+                    "{}",
+                    replace_control_characters(&directory.full_path).red().bold()
+                )?;
                 continue;
             }
 
             let text = if utils::is_directory_empty_on_disk(&directory.full_path) {
                 // Empty folder: print in yellow (no highlight to avoid mixed colors)
-                directory.full_path.yellow().to_string()
+                replace_control_characters(&directory.full_path).yellow().to_string()
             } else {
                 highlight_patterns.highlight(&directory.full_path).into_owned()
             };
@@ -721,14 +749,18 @@ fn display_list(
         // Show directories first, then files (both already sorted by caller)
         for directory in directories {
             if !utils::check_directory_exists(&directory.full_path) {
-                writeln!(output, "{}", directory.full_path.red().bold())?;
+                writeln!(
+                    output,
+                    "{}",
+                    replace_control_characters(&directory.full_path).red().bold()
+                )?;
                 continue;
             }
 
             let text = if utils::is_directory_empty_on_disk(&directory.full_path) {
-                directory.full_path.yellow().to_string()
+                replace_control_characters(&directory.full_path).yellow().to_string()
             } else {
-                directory.full_path.cyan().to_string()
+                replace_control_characters(&directory.full_path).cyan().to_string()
             };
             writeln!(output, "{}", config.hyperlinks.wrap(&directory.full_path, &text))?;
         }
@@ -895,17 +927,17 @@ fn print_entry_info(
                 |size_bytes| format!("{:>10}", format_size(size_bytes)),
             ),
             format!("{file_count:>8}"),
-            entry.full_path.magenta().to_string(),
+            replace_control_characters(&entry.full_path).magenta().to_string(),
         ),
         EntryStatus::EmptyDirectory => (
             format!("{:>10}", "-"),
             format!("{:>8}", ""),
-            entry.full_path.yellow().to_string(),
+            replace_control_characters(&entry.full_path).yellow().to_string(),
         ),
         EntryStatus::MissingDirectory => (
             format!("{:>10}", "-"),
             format!("{:>8}", ""),
-            entry.full_path.red().to_string(),
+            replace_control_characters(&entry.full_path).red().to_string(),
         ),
     };
 
@@ -3088,5 +3120,61 @@ mod test_max_results {
         };
         let drive_d_lines: Vec<String> = search_output(&drive_d, &database).lines().map(String::from).collect();
         assert_eq!(drive_d_lines, vec!["D:\\files\\item_3.txt", "D:\\files\\item_4.txt"]);
+    }
+}
+
+#[cfg(test)]
+mod test_control_characters_in_names {
+    use filefind_common::config::HyperlinkMode;
+
+    use super::*;
+    use crate::test_utils::make_file;
+
+    /// Name with an escape, a bell, and a newline, and the way it is printed.
+    const NAME: &str = "a\x1b]8;;evil\x07b\nc.txt";
+    const PRINTED: &str = "a\u{241B}]8;;evil\u{2407}b\u{240A}c.txt";
+
+    /// Write one duplicate group and one info line of a file with control characters in its name.
+    fn printed(hyperlinks: &Hyperlinker) -> String {
+        let file = make_file(NAME, &format!("/media/{NAME}"), 5);
+        let mut output = Vec::new();
+        let groups = [(NAME.to_string(), vec![file.clone()])];
+        write_duplicate_groups(&mut output, &groups, DuplicateLabel::Key, hyperlinks).unwrap();
+        for status in [
+            EntryStatus::File,
+            EntryStatus::EmptyDirectory,
+            EntryStatus::MissingDirectory,
+        ] {
+            print_entry_info(&mut output, &file, &HighlightPatterns::new(&[]), status, hyperlinks).unwrap();
+        }
+        String::from_utf8(output).unwrap()
+    }
+
+    #[test]
+    fn names_are_printed_with_visible_symbols() {
+        let output = printed(&Hyperlinker::disabled());
+
+        assert_eq!(output.matches(PRINTED).count(), 5, "{output:?}");
+        assert!(!output.contains('\x07'), "{output:?}");
+        assert_eq!(output.lines().count(), 5, "{output:?}");
+    }
+
+    #[test]
+    fn link_target_keeps_its_percent_encoding() {
+        let hyperlinks = Hyperlinker::new(HyperlinkMode::Always, "file");
+
+        let output = printed(&hyperlinks);
+
+        assert!(output.contains("/media/a%1B%5D8"), "{output:?}");
+        assert!(output.contains(PRINTED), "{output:?}");
+        assert!(!output.contains("evil\x07"), "{output:?}");
+    }
+
+    #[test]
+    fn highlighted_names_are_replaced_too() {
+        let text = HighlightPatterns::new(&["evil"]).highlight(NAME).into_owned();
+
+        assert!(!text.contains('\x07') && !text.contains('\n'), "{text:?}");
+        assert!(text.contains("evil"), "{text:?}");
     }
 }
