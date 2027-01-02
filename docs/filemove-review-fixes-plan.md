@@ -239,7 +239,7 @@ Update `crates/filemove-gui/README.md` in the task that changes keys or adds a w
 
 #### Then: what is missing
 
-- [ ] **4.4** `filemove-gui: take dropped and pasted files`
+- [x] **4.4** `filemove-gui: take dropped and pasted files`
 
   The window takes files only from Explorer through `WindowRequest::Select`.
   Accept files dropped on the window.

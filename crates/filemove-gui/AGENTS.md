@@ -9,7 +9,7 @@ See the root `AGENTS.md` for the general workspace rules, and `/update-gpui-kit`
 - `app.rs` - The state behind the main window, and the message shown when the queue cannot be opened
 - `session.rs` - The queue of this process, and the messages from its threads to the UI thread
 - `launch.rs` - What the arguments of a launch ask for, and handing it to the process that owns the queue
-- `selection.rs` - Files chosen in Explorer that wait for their target
+- `selection.rs` - Files chosen in Explorer, dropped, or pasted that wait for their target
 - `overall.rs` - The progress of all jobs together, for the title bar and the taskbar button
 - `taskbar.rs` - The progress on the taskbar button, which only Windows has
 - `job_row.rs` - What a row of the job list shows, with its formatters and speed history, without any drawing

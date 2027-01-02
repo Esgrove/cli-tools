@@ -74,6 +74,9 @@ pub const MOVE_SELECTION: &str = "selection-move";
 /// Forgets the chosen files.
 pub const CLEAR_SELECTION: &str = "selection-clear";
 
+/// Says how to add files while there are no jobs.
+pub const EMPTY_HINT: &str = "empty-hint";
+
 /// Opens the menu of the window.
 pub const MAIN_MENU: &str = "main-menu";
 

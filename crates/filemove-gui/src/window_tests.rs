@@ -20,13 +20,16 @@ use cli_tools_filemove::{
 use cli_tools_filemove::{config::BypassKey, explorer::ExplorerScope, test_support::TemporaryExplorer};
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::test::TestWindowExt as _;
-use gpui_kit::{AppContext as _, ElementId, TestAppContext, Window, px, size};
+use gpui_kit::{
+    AppContext as _, ElementId, ExternalPaths, FileDropEvent, TestAppContext, VisualTestContext, Window, point, px,
+    size,
+};
 
 use crate::closing::QUIT_KEYS;
 use crate::control_ids::{
-    ANSWER_OVERWRITE, ANSWER_SKIP, APPLY_TO_ALL, COPY_PROBLEMS, COPY_SELECTION, DRIVE_TYPE, FILES, HANDLE, JOB_ROW,
-    MAX_JOBS, MOVE_SELECTION, NEVER_ASK, ONLY_PROBLEMS, PAUSE, QUIT_NOW, REMOVE, REMOVE_FILE, RESUME, RETRY, SETTINGS,
-    STOP, UNATTENDED, VERIFICATION, VERIFY, WHOLE_TEXT, file_cell, limit_control, of_job,
+    ANSWER_OVERWRITE, ANSWER_SKIP, APPLY_TO_ALL, COPY_PROBLEMS, COPY_SELECTION, DRIVE_TYPE, EMPTY_HINT, FILES, HANDLE,
+    JOB_ROW, MAX_JOBS, MOVE_SELECTION, NEVER_ASK, ONLY_PROBLEMS, PAUSE, QUIT_NOW, REMOVE, REMOVE_FILE, RESUME, RETRY,
+    SETTINGS, STOP, UNATTENDED, VERIFICATION, VERIFY, WHOLE_TEXT, file_cell, limit_control, of_job,
 };
 #[cfg(windows)]
 use crate::control_ids::{BYPASS_KEY, EXPLORER};
@@ -577,6 +580,30 @@ async fn chosen_files_wait_for_their_target(cx: &mut TestAppContext) {
     fixture.drive(cx, |window, cx| {
         assert_eq!(fixture.view.read(cx).selection.len(), 0);
         assert!(window.try_find(COPY_SELECTION).is_none());
+    });
+}
+
+#[gpui_kit::test]
+fn dropped_files_wait_for_their_target(cx: &mut TestAppContext) {
+    let fixture = Fixture::new(cx);
+    fixture.drive(cx, |window, cx| {
+        window.render_frame(cx);
+        let hint = window.find(EMPTY_HINT).label().map(ToString::to_string).unwrap();
+        assert!(hint.contains("Drop files here"), "{hint}");
+    });
+    let files = ["one.txt", "two.txt"].map(|name| fixture.tree.file_with(&format!("from/{name}"), name));
+    let position = point(px(200.0), px(200.0));
+    let mut window = VisualTestContext::from_window(fixture.window, cx);
+    window.simulate_event(FileDropEvent::Entered {
+        position,
+        paths: ExternalPaths(files.iter().cloned().collect()),
+    });
+    window.simulate_event(FileDropEvent::Pending { position });
+    window.simulate_event(FileDropEvent::Submit { position });
+    fixture.drive(cx, |window, cx| {
+        assert_eq!(fixture.view.read(cx).selection, files);
+        window.render_frame(cx);
+        assert!(window.try_find(COPY_SELECTION).is_some());
     });
 }
 

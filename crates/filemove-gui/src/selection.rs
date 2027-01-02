@@ -1,4 +1,4 @@
-//! Files that were chosen in Explorer, and the question where they go.
+//! Files that were chosen in Explorer, dropped on the window, or pasted, and the question where they go.
 //!
 //! Explorer starts one process per selected file, and each hands its file to the window.
 //! The files therefore gather here until the user says what to do with them.
@@ -6,7 +6,11 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
+#[cfg(windows)]
+use cli_tools_filemove::clipboard::ClipboardFiles;
 use cli_tools_filemove::{Operation, TransferJob};
+#[cfg(windows)]
+use gpui_kit::AppContext as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{ActiveTheme as _, IconName, Sizable as _};
 use gpui_kit::{Context, Div, ParentElement as _, PathPromptOptions, Styled as _, Window, div};
@@ -61,18 +65,61 @@ impl AppView {
                     .ghost()
                     .small()
                     .on_click(cx.listener(|view, _, _, cx| {
-                        view.selection.clear();
+                        view.clear_selection();
                         cx.notify();
                     })),
             )
     }
 
+    /// Add the files on the clipboard, which stay there until they are moved.
+    #[cfg(windows)]
+    pub(crate) fn paste(cx: &Context<Self>) {
+        // Another program can keep the clipboard open for a while.
+        let reading = cx.background_spawn(async { ClipboardFiles::read() });
+        cx.spawn(async move |view, cx| {
+            let read = reading.await;
+            // The view is gone only when the window closes.
+            let _ = view.update(cx, |view, cx| match read {
+                Ok(Some(files)) => {
+                    view.select(files.sources.clone(), cx);
+                    view.cut_files = (files.operation == Operation::Move).then_some(files);
+                }
+                Ok(None) => {}
+                Err(error) => view.show_result(Err(error), cx),
+            });
+        })
+        .detach();
+    }
+
+    /// Forget the chosen files.
+    fn clear_selection(&mut self) {
+        self.selection.clear();
+        #[cfg(windows)]
+        {
+            self.cut_files = None;
+        }
+    }
+
     /// Submit a job for the chosen files, which are kept when the queue refuses it.
-    fn transfer_selection(&mut self, operation: Operation, target: &Path) -> Result<()> {
+    #[cfg_attr(
+        not(windows),
+        expect(unused_variables, reason = "only Windows takes moved files off the clipboard")
+    )]
+    fn transfer_selection(&mut self, operation: Operation, target: &Path, cx: &Context<Self>) -> Result<()> {
         let options = self.session.queue.config().transfer_options();
         let job = TransferJob::new(operation, self.selection.iter().cloned(), target, options)?;
         self.session.queue.submit(job)?;
-        self.selection.clear();
+        // The files are gone from their place soon, so they cannot be pasted again.
+        #[cfg(windows)]
+        if let Some(files) = self.cut_files.take_if(|_| operation == Operation::Move) {
+            cx.background_spawn(async move {
+                if let Err(error) = files.clear_after_move() {
+                    tracing::warn!("{error:#}");
+                }
+            })
+            .detach();
+        }
+        self.clear_selection();
         Ok(())
     }
 
@@ -97,7 +144,7 @@ impl AppView {
             };
             let _ = view.update(cx, |view, cx| {
                 let result = answer.and_then(|paths| match paths.as_deref() {
-                    Some([target, ..]) => view.transfer_selection(operation, target),
+                    Some([target, ..]) => view.transfer_selection(operation, target, cx),
                     _ => Ok(()),
                 });
                 view.show_result(result, cx);

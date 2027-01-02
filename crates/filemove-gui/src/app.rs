@@ -5,17 +5,19 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use anyhow::Result;
+#[cfg(windows)]
+use cli_tools_filemove::clipboard::ClipboardFiles;
 use cli_tools_filemove::{JobCommand, JobId, JobQueue, WindowRequest};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::menu::DropdownMenu as _;
-use gpui_kit::component::{IconName, Sizable as _};
+use gpui_kit::component::{ActiveTheme as _, IconName, Sizable as _};
 use gpui_kit::{
-    Anchor, AnyWindowHandle, Context, Div, InteractiveElement as _, IntoElement, ParentElement as _, Render,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Window, div,
+    Anchor, AnyWindowHandle, Context, Div, ExternalPaths, InteractiveElement as _, IntoElement, ParentElement as _,
+    Render, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, TestSupportExt as _, Window, div,
 };
 
 use crate::closing::{OpenSettings, Quit, WindowActions};
-use crate::control_ids::{MAIN_MENU, SETTINGS};
+use crate::control_ids::{EMPTY_HINT, MAIN_MENU, SETTINGS};
 use crate::file_table::FileTable;
 use crate::job_row::{JobRow, update_rows};
 use crate::overall::OverallProgress;
@@ -27,6 +29,13 @@ use crate::theme::{color, follow_system, palette};
 /// Name of the app in its window title.
 pub const APP_TITLE: &str = "Filemove";
 
+/// How files get into the window, shown while it is empty.
+const ADD_FILES_HINT: &str = if cfg!(windows) {
+    "Drop files here, or copy or cut them and press Ctrl+V"
+} else {
+    "Drop files here"
+};
+
 /// The content of the main window.
 pub struct AppView {
     /// The queue that this process owns, which answers other processes while the window is open.
@@ -35,6 +44,9 @@ pub struct AppView {
     pub(crate) actions: WindowActions,
     /// Files that were chosen in Explorer and have no target yet.
     pub(crate) selection: Vec<PathBuf>,
+    /// The cut files among them, which leave the clipboard once they are moved.
+    #[cfg(windows)]
+    pub(crate) cut_files: Option<ClipboardFiles>,
     /// Whether the app quits after the files in flight.
     pub(crate) is_finishing: bool,
     /// One row per job, in the order of the queue.
@@ -74,6 +86,8 @@ impl AppView {
             session,
             actions,
             selection: Vec::new(),
+            #[cfg(windows)]
+            cut_files: None,
             is_finishing: false,
             rows: Vec::new(),
             file_table: None,
@@ -271,10 +285,20 @@ impl Render for AppView {
         }
         let list = div().id("job-list").flex_1().min_h_0().flex();
         let list = if self.rows.is_empty() {
-            list.items_center()
+            list.flex_col()
+                .items_center()
                 .justify_center()
+                .gap_1()
                 .text_color(color(palette.muted_foreground))
                 .child("No transfers")
+                .child(
+                    div()
+                        .id(EMPTY_HINT)
+                        .aria_label(ADD_FILES_HINT)
+                        .test_support()
+                        .text_sm()
+                        .child(ADD_FILES_HINT),
+                )
         } else {
             list.flex_col()
                 .gap_1()
@@ -283,7 +307,10 @@ impl Render for AppView {
                 .children(self.rows.iter().map(|row| self.render_row(row, cx)))
         };
         let selection = (!self.selection.is_empty()).then(|| self.render_selection(cx));
+        let hovered = cx.theme().colors.list_hover;
         content
+            .drag_over::<ExternalPaths>(move |style, _, _, _| style.bg(hovered))
+            .on_drop(cx.listener(|view, files: &ExternalPaths, _, cx| view.select(files.paths().to_vec(), cx)))
             .flex()
             .flex_col()
             .children(selection)

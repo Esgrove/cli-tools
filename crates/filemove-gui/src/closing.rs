@@ -25,6 +25,10 @@ pub const QUIT_KEYS: &str = if cfg!(target_os = "macos") { "cmd-q" } else { "ctr
 /// Shortcut that opens the settings.
 const SETTINGS_KEYS: &str = if cfg!(target_os = "macos") { "cmd-," } else { "ctrl-," };
 
+/// Shortcut that takes the files on the clipboard.
+#[cfg(windows)]
+const PASTE_KEYS: &str = "ctrl-v";
+
 /// Longest wait before the thread that waits for the last file looks again.
 const IDLE_CHECK_INTERVAL: Duration = Duration::from_mins(1);
 
@@ -37,6 +41,12 @@ pub struct Quit;
 #[derive(Clone, Default, PartialEq, Eq, Debug, gpui_kit::Action)]
 #[action(namespace = filemove)]
 pub struct OpenSettings;
+
+/// Takes the files that were copied or cut in another program.
+#[cfg(windows)]
+#[derive(Clone, Default, PartialEq, Eq, Debug, gpui_kit::Action)]
+#[action(namespace = filemove)]
+pub struct PasteFiles;
 
 /// What closing does outside of the view, which tests replace.
 pub struct WindowActions {
@@ -157,6 +167,12 @@ pub fn handle_closing(view: &Entity<AppView>, window: &Window, cx: &mut App) {
             });
         });
     };
+    #[cfg(windows)]
+    {
+        let paste = in_window.clone();
+        cx.on_action(move |_: &PasteFiles, cx| paste(cx, |_, _, cx| AppView::paste(cx)));
+        cx.bind_keys([KeyBinding::new(PASTE_KEYS, PasteFiles, None)]);
+    }
     let open_settings = in_window.clone();
     cx.on_action(move |_: &Quit, cx| in_window(cx, AppView::request_quit));
     cx.on_action(move |_: &OpenSettings, cx| open_settings(cx, |view, _, cx| view.open_settings(cx)));
