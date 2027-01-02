@@ -116,15 +116,44 @@ pub fn trash_indexed_paths(state: &AppState, paths: &[String]) -> Result<FileAct
 /// # Errors
 /// Returns an error if the request is empty, locking cannot be initialized,
 /// or index verification fails before any path is mutated.
-pub fn trash_indexed_paths_with<F>(state: &AppState, paths: &[String], mut trash_fn: F) -> Result<FileActionReport>
+pub fn trash_indexed_paths_with<F>(state: &AppState, paths: &[String], trash_fn: F) -> Result<FileActionReport>
 where
     F: FnMut(&Path) -> Result<()>,
 {
+    trash_with_store(state, paths, trash_fn, open_lock_store)
+}
+
+/// Move one or more indexed files into `destination_dir` using `safe_move_file` and reconcile the index.
+///
+/// Preserves and reconciles earlier successes when later items in the batch encounter errors.
+/// When several sources have the same name, the first one is moved and the others fail,
+/// so `overwrite` only replaces files that are not part of the batch.
+/// A source that is already in the destination keeps its name ahead of every other source.
+///
+/// # Errors
+/// Returns an error if no paths are supplied, the destination directory is invalid, locking fails,
+/// or index verification fails before any path is mutated.
+pub fn move_indexed_paths(
+    state: &AppState,
+    paths: &[String],
+    destination_dir: &str,
+    overwrite: bool,
+) -> Result<FileActionReport> {
+    move_with_store(state, paths, destination_dir, overwrite, open_lock_store)
+}
+
+/// Implement [`trash_indexed_paths_with`] with the lock store that `open_store` returns.
+fn trash_with_store(
+    state: &AppState,
+    paths: &[String],
+    mut trash_fn: impl FnMut(&Path) -> Result<()>,
+    open_store: impl FnOnce() -> Result<Option<ActiveLockStore>>,
+) -> Result<FileActionReport> {
     if paths.is_empty() {
         bail!("No paths supplied for trash action");
     }
 
-    let lock_store = open_lock_store()?;
+    let lock_store = open_store()?;
     let mut results = Vec::with_capacity(paths.len());
     let mut changes = Vec::new();
     let mut succeeded = 0usize;
@@ -161,7 +190,9 @@ where
         let path_buf = PathBuf::from(raw_path);
         let on_disk = disk_path(&path_buf);
         let is_directory = on_disk.is_dir();
-        let _guard = match acquire_lock_guard(lock_store.as_ref(), std::slice::from_ref(&path_buf), "trash") {
+        let directory = is_directory.then_some(path_buf.as_path());
+        let lock_paths = std::slice::from_ref(&path_buf);
+        let _guard = match acquire_lock_guard(lock_store.as_ref(), lock_paths, directory, "trash") {
             Ok(guard) => guard,
             Err(message) => {
                 failed += 1;
@@ -211,21 +242,13 @@ where
     })
 }
 
-/// Move one or more indexed files into `destination_dir` using `safe_move_file` and reconcile the index.
-///
-/// Preserves and reconciles earlier successes when later items in the batch encounter errors.
-/// When several sources have the same name, the first one is moved and the others fail,
-/// so `overwrite` only replaces files that are not part of the batch.
-/// A source that is already in the destination keeps its name ahead of every other source.
-///
-/// # Errors
-/// Returns an error if no paths are supplied, the destination directory is invalid, locking fails,
-/// or index verification fails before any path is mutated.
-pub fn move_indexed_paths(
+/// Implement [`move_indexed_paths`] with the lock store that `open_store` returns.
+fn move_with_store(
     state: &AppState,
     paths: &[String],
     destination_dir: &str,
     overwrite: bool,
+    open_store: impl FnOnce() -> Result<Option<ActiveLockStore>>,
 ) -> Result<FileActionReport> {
     if paths.is_empty() {
         bail!("No paths supplied for move action");
@@ -249,7 +272,7 @@ pub fn move_indexed_paths(
     } else {
         OverwritePolicy::Skip
     };
-    let lock_store = open_lock_store()?;
+    let lock_store = open_store()?;
     let mut reservations = reserve_sources_in_place(paths, destination_root);
     let mut results = Vec::with_capacity(paths.len());
     let mut changes = Vec::new();
@@ -393,7 +416,8 @@ fn move_single_indexed_path(
         });
     }
     let lock_paths = [source_path.clone(), target_path.clone()];
-    let _guard = match acquire_lock_guard(lock_store, &lock_paths, "move") {
+    let directory = is_directory.then_some(source_path.as_path());
+    let _guard = match acquire_lock_guard(lock_store, &lock_paths, directory, "move") {
         Ok(guard) => guard,
         Err(message) => {
             return Ok(FileActionItemResult {
@@ -447,13 +471,26 @@ fn open_lock_store() -> Result<Option<ActiveLockStore>> {
     ActiveLockStore::open_default_optional("filefind-web")
 }
 
-/// Acquire a cross-tool lock guard when the lock store is available.
+/// Acquire a cross-tool lock guard on `paths` when the lock store is available.
+///
+/// For an action on a whole `directory`, a file below it that another tool holds refuses the lock as well.
 fn acquire_lock_guard(
     store: Option<&ActiveLockStore>,
     paths: &[PathBuf],
+    directory: Option<&Path>,
     operation: &str,
 ) -> std::result::Result<Option<FileLockGuard>, String> {
-    lock_or_skip(store, paths, operation).map_err(|refusal| match refusal {
+    let locked = lock_or_skip(store, paths, operation).and_then(|guard| {
+        let (Some(store), Some(directory)) = (store, directory) else {
+            return Ok(guard);
+        };
+        match store.find_lock_below(directory) {
+            Ok(None) => Ok(guard),
+            Ok(Some(holder)) => Err(LockRefusal::Held(Box::new(holder))),
+            Err(error) => Err(LockRefusal::Failed(error)),
+        }
+    });
+    locked.map_err(|refusal| match refusal {
         LockRefusal::Held(holder) => format!(
             "Locked by {} ({}) with PID {}",
             holder.tool, holder.operation, holder.pid
@@ -1031,5 +1068,109 @@ mod test_move_name_collisions {
         assert_eq!((report.succeeded, report.failed), (1, 0), "{:?}", report.results);
         assert_eq!(tree.read("dest/notes.txt"), "new");
         assert!(!tree.join("a/notes.txt").exists());
+    }
+}
+
+#[cfg(test)]
+mod test_locks_inside_directories {
+    use std::sync::{Arc, RwLock};
+
+    use cli_tools_db::locks::AcquireOutcome;
+    use filefind_common::memory_index::MemoryIndex;
+    use filefind_common::types::{FileEntry, IndexedVolume, VolumeType};
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::source::{InProcessSource, WebDataSource};
+
+    /// An indexed directory with one file that another tool may hold.
+    struct LockedDirectory {
+        /// Parent of the directory, the lock database, and the destination of moves.
+        temp: TempDir,
+        /// The indexed directory.
+        directory: PathBuf,
+        /// State whose index holds the directory.
+        state: AppState,
+    }
+
+    impl LockedDirectory {
+        fn new() -> Self {
+            let temp = TempDir::new().unwrap();
+            let directory = temp.path().join("dir");
+            std::fs::create_dir(&directory).unwrap();
+            std::fs::create_dir(temp.path().join("destination")).unwrap();
+            std::fs::write(directory.join("file.mkv"), "video").unwrap();
+            let mut index = MemoryIndex::new();
+            let mut volume = IndexedVolume::new("TEST".into(), "/".into(), VolumeType::Local);
+            volume.id = Some(1);
+            index.upsert_volume(volume);
+            index.upsert_file(&FileEntry::new(
+                1,
+                "dir".into(),
+                directory.to_string_lossy().into_owned(),
+                true,
+            ));
+            let source = InProcessSource::from_memory_index(Arc::new(RwLock::new(index)), None, None);
+            let state = AppState::new(Arc::new(WebDataSource::InProcess(source)), true, 100, &[]);
+            Self { temp, directory, state }
+        }
+
+        fn store(&self, tool: &str) -> ActiveLockStore {
+            ActiveLockStore::open_at(self.temp.path().join("cli-tools.redb"), tool).unwrap()
+        }
+
+        fn paths(&self) -> Vec<String> {
+            vec![self.directory.to_string_lossy().into_owned()]
+        }
+
+        fn trash(&self) -> FileActionReport {
+            trash_with_store(
+                &self.state,
+                &self.paths(),
+                |path| Ok(std::fs::remove_dir_all(path)?),
+                || Ok(Some(self.store("filefind-web"))),
+            )
+            .unwrap()
+        }
+
+        fn move_to_destination(&self) -> FileActionReport {
+            let destination = self.temp.path().join("destination");
+            move_with_store(
+                &self.state,
+                &self.paths(),
+                &destination.to_string_lossy(),
+                false,
+                || Ok(Some(self.store("filefind-web"))),
+            )
+            .unwrap()
+        }
+    }
+
+    #[test]
+    fn a_held_file_inside_a_directory_refuses_its_trash_and_its_move() {
+        let fixture = LockedDirectory::new();
+        let holder = fixture.store("vconvert");
+        let file = fixture.directory.join("file.mkv");
+        let outcome = holder.try_acquire(std::slice::from_ref(&file), "convert").unwrap();
+        assert!(matches!(outcome, AcquireOutcome::Acquired(_)));
+
+        for report in [fixture.trash(), fixture.move_to_destination()] {
+            assert_eq!((report.succeeded, report.failed), (0, 1));
+            let message = report.results[0].message.as_deref().unwrap();
+            assert!(message.contains("vconvert (convert)"), "{message}");
+            assert!(file.is_file());
+        }
+
+        drop(outcome);
+        assert_eq!(fixture.move_to_destination().succeeded, 1);
+        assert!(!fixture.directory.exists());
+    }
+
+    #[test]
+    fn a_directory_without_held_files_is_trashed() {
+        let fixture = LockedDirectory::new();
+
+        assert_eq!(fixture.trash().succeeded, 1);
+        assert!(!fixture.directory.exists());
     }
 }

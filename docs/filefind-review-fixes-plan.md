@@ -917,7 +917,7 @@ Its `<img>` requests to `/api/search` are served too, each a scan of the index.
   Test: an empty and a padded host find a server on the loopback address.
   Fix: one normalization for the bind, the probe, and the header, used by the CLI, the daemon, and the tray.
 
-- [ ] **11.5** `filefind-web: respect locks on the files of a moved or trashed directory` (P3, traced)
+- [x] **11.5** `filefind-web: respect locks on the files of a moved or trashed directory` (P3, traced)
 
   The web actions lock only the path of the directory (`actions.rs`, lines 161 to 171 and 350 to 373),
   and `try_acquire` compares whole keys (`crates/db/src/locks.rs`, lines 353 to 359).

@@ -17,6 +17,7 @@ Local HTTP/SSE dashboard library embedded in `filefindd` and hosted standalone b
   shutdown watch channel, and UNC path mapping.
 - `src/charts.rs` - Server-rendered inline SVG chart builders backed by `cli-tools-web`.
 - `src/actions.rs` - OS file reveal, gated trash, and gated verified moves with `ActiveLockStore`,
+  which also refuse a directory while another tool holds a file inside it,
   exact path verification, and durable index synchronization.
 - `src/routes.rs` - `#[axum::debug_handler]` HTTP JSON, HTML, and asset routes,
   JSON `404` and `405` fallbacks, `x-request-id` propagation,

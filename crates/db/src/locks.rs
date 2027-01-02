@@ -486,6 +486,44 @@ impl ActiveLockStore {
         Ok(None)
     }
 
+    /// Find a live lock of an owner other than this store on anything below `directory`.
+    ///
+    /// Locks cover single paths, so a tool that moves or removes a whole directory asks here for the files in it.
+    /// A lock on `directory` itself is not reported, since [`Self::try_acquire`] refuses it.
+    ///
+    /// # Errors
+    /// Returns an error if the database query fails.
+    pub fn find_lock_below(&self, directory: &Path) -> Result<Option<LockInfo>> {
+        let mut prefix = normalize_lock_path(directory);
+        if prefix.is_empty() {
+            return Ok(None);
+        }
+        if !prefix.ends_with(std::path::is_separator) {
+            prefix.push(std::path::MAIN_SEPARATOR);
+        }
+
+        let read_txn = self
+            .database
+            .begin_read()
+            .context("Failed to begin read transaction for lock lookup")?;
+        let Some(table) = store::open_table_if_exists(&read_txn, ACTIVE_LOCKS_TABLE)? else {
+            return Ok(None);
+        };
+
+        let now = unix_now_seconds();
+        for entry in table.range(prefix.as_str()..).context("Failed to query active_locks")? {
+            let (key, value) = entry.context("Failed to read active_locks entry")?;
+            if !key.value().starts_with(&prefix) {
+                break;
+            }
+            let info = value.value();
+            if info.owner_id != self.owner_id && is_lock_live(&info, now, &self.hostname) {
+                return Ok(Some(info));
+            }
+        }
+        Ok(None)
+    }
+
     /// Release every lock entry currently owned by this store (useful in signal handlers).
     ///
     /// # Errors
@@ -2037,5 +2075,58 @@ mod test_lock_or_skip {
             failed.skip_message("file", "Movie.mp4"),
             "Skipping Movie.mp4 because active lock could not be acquired: simulated redb write failure"
         );
+    }
+}
+
+#[cfg(test)]
+mod test_locks_below_a_directory {
+    use std::fs;
+
+    use tempfile::TempDir;
+
+    use super::*;
+
+    fn lock(store: &ActiveLockStore, path: &Path) -> FileLockGuard {
+        match store.try_acquire(&[path.to_path_buf()], "test").unwrap() {
+            AcquireOutcome::Acquired(guard) => guard,
+            AcquireOutcome::AlreadyLocked(holder) => panic!("already locked by {holder:?}"),
+        }
+    }
+
+    #[test]
+    fn finds_only_live_locks_of_other_owners_below_the_directory() {
+        let temp = TempDir::new().unwrap();
+        let database = temp.path().join("cli-tools.redb");
+        let asking = ActiveLockStore::open_at(database.clone(), "asking").unwrap();
+        let other = ActiveLockStore::open_at(database, "other").unwrap();
+        let directory = temp.path().join("dir");
+        fs::create_dir_all(directory.join("nested")).unwrap();
+        fs::create_dir_all(temp.path().join("dir-sibling")).unwrap();
+        let find = || asking.find_lock_below(&directory).unwrap().map(|holder| holder.tool);
+
+        let _sibling = lock(&other, &temp.path().join("dir-sibling").join("file.mkv"));
+        let _own = lock(&asking, &directory.join("own.mkv"));
+        let directory_itself = lock(&other, &directory);
+        assert_eq!(find(), None);
+        drop(directory_itself);
+
+        let nested = lock(&other, &directory.join("nested").join("file.mkv"));
+        assert_eq!(find().as_deref(), Some("other"));
+        drop(nested);
+        assert_eq!(find(), None);
+    }
+
+    #[test]
+    fn finds_a_lock_below_a_root_directory() {
+        let temp = TempDir::new().unwrap();
+        let database = temp.path().join("cli-tools.redb");
+        let asking = ActiveLockStore::open_at(database.clone(), "asking").unwrap();
+        let other = ActiveLockStore::open_at(database, "other").unwrap();
+        let _guard = lock(&other, &temp.path().join("file.mkv"));
+
+        let root = temp.path().canonicalize().unwrap();
+        let root = root.ancestors().last().unwrap();
+
+        assert!(asking.find_lock_below(root).unwrap().is_some());
     }
 }
