@@ -155,12 +155,13 @@ The other file then fails to publish and keeps its source.
 `cleanup.rs` says that runs wait for cleanups,
 which holds for the cleanup threads of stopped and removed jobs and not for the cleanup of a starting run.
 
-- [ ] **3.1** `filemove: test that crash cleanup keeps a staged copy in use`
+- [x] **3.1** `filemove: test that crash cleanup keeps a staged copy in use`
 
   Reproduce first in the tests of `journal.rs`:
   stage a copy for `to/clip.mkv` with `stage_file_copy` and keep the `StagedCopy`,
   then call `clean_up_after_crash` with an interrupted file whose source exists and whose target is `to/clip.mkv`.
   Today the temporary file is removed. Record that result here.
+  Result on macOS: reproduced. The cleanup lists `to/clip.mkv.copy-tmp` as removed while its `StagedCopy` is alive.
   When the delete cannot be reproduced, drop the finding and write the reason into this file instead of fixing.
 
 - [ ] **3.2** `filemove: keep staged copies of files that are locked`

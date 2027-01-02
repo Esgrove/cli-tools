@@ -498,6 +498,7 @@ fn decode<'a, T: Deserialize<'a>>(bytes: &'a [u8]) -> Result<T> {
 
 #[cfg(test)]
 mod test_journal {
+    use cli_tools_common::file_handling::{CopyOptions, stage_file_copy};
     use cli_tools_common::test_support::TempTree;
 
     use super::*;
@@ -734,6 +735,22 @@ mod test_journal {
         };
         assert_eq!(clean_up_after_crash(&files), expected);
         assert_eq!(tree.files(), ["from/one.txt", "to/two.txt", "to/two.txt.copy-tmp"]);
+    }
+
+    #[test]
+    fn a_staged_copy_in_use_is_kept() {
+        let tree = TempTree::new();
+        tree.file_with("from/clip.mkv", "crashed");
+        let other = tree.file_with("other/clip.mkv", "running");
+        fs::create_dir(tree.join("to")).unwrap();
+        let options = CopyOptions::new(OverwritePolicy::Error);
+        let copy = stage_file_copy(&other, &tree.join("to/clip.mkv"), options, None).unwrap();
+        let files = [interrupted(&tree, "from/clip.mkv", "to/clip.mkv")];
+
+        let cleanup = clean_up_after_crash(&files);
+
+        assert_eq!(cleanup, CrashCleanup::default());
+        assert_eq!(fs::read_to_string(copy.path()).unwrap(), "running");
     }
 
     #[test]
