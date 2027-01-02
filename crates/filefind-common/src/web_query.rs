@@ -585,7 +585,7 @@ pub fn extract_extension_lower(file_name: &str) -> String {
     file_name
         .get(dot_index + 1..)
         .filter(|ext| !ext.is_empty())
-        .map_or_default(str::to_ascii_lowercase)
+        .map_or_default(str::to_lowercase)
 }
 
 /// Classify a lowercase file extension (without leading `.`) into a [`FileCategory`].
@@ -805,6 +805,7 @@ mod test_classification_and_paths {
     #[test]
     fn extracts_lowercase_extension_and_handles_dotfiles() {
         assert_eq!(extract_extension_lower("Movie.2026.MKV"), "mkv");
+        assert_eq!(extract_extension_lower("song.ÄÖ"), "äö");
         assert_eq!(extract_extension_lower(".gitignore"), "");
         assert_eq!(extract_extension_lower("Makefile"), "");
         assert_eq!(extract_extension_lower("trailing."), "");

@@ -226,7 +226,7 @@ impl MemoryIndex {
         let normalized_extensions: HashSet<String> = filter
             .extensions
             .iter()
-            .map(|ext| ext.trim().trim_start_matches('.').to_ascii_lowercase())
+            .map(|ext| ext.trim().trim_start_matches('.').to_lowercase())
             .filter(|ext| !ext.is_empty())
             .collect();
 
@@ -537,6 +537,34 @@ mod test_memory_index_web_search {
             created_time: modified_time,
             modified_time,
             mft_reference: None,
+        }
+    }
+
+    #[test]
+    fn extensions_with_non_ascii_letters_match_in_any_letter_case() {
+        let mut index = sample_index();
+        index.upsert_files(&[
+            make_entry(1, r"C:\a.ÄÖ", "a.ÄÖ", 10, false, 0),
+            make_entry(1, r"C:\b.äö", "b.äö", 20, false, 0),
+        ]);
+
+        let analytics = index.compute_analytics(None, 0);
+        let rows: Vec<(&str, u64, u64)> = analytics
+            .top_extensions_by_size
+            .iter()
+            .filter(|row| !row.extension.is_ascii())
+            .map(|row| (row.extension.as_str(), row.file_count, row.total_bytes))
+            .collect();
+        assert_eq!(rows, [("äö", 2, 30)]);
+
+        for extension in ["äö", "ÄÖ", ".Äö"] {
+            let page = index
+                .search_filtered(&WebSearchFilter {
+                    extensions: vec![extension.to_string()],
+                    ..WebSearchFilter::default()
+                })
+                .unwrap();
+            assert_eq!(page.total_matches, 2, "{extension}");
         }
     }
 

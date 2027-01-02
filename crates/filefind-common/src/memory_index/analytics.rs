@@ -120,7 +120,7 @@ struct AnalyticsAccumulator<'a> {
     /// Byte totals per [`FileCategory`].
     category_bytes: [u64; 9],
     /// Per-extension `(file_count, total_bytes)` totals borrowing directly from the arena when ASCII.
-    extension_totals: FastHashMap<Cow<'a, str>, (u64, u64)>,
+    extension_totals: FastHashMap<&'a str, (u64, u64)>,
     /// File counts per size histogram bucket.
     size_counts: [u64; SIZE_BUCKET_COUNT],
     /// Byte totals per size histogram bucket.
@@ -192,15 +192,8 @@ impl<'a> AnalyticsAccumulator<'a> {
 
         let name = index.name_str(entry);
         let lower_name = index.lower_name_str(entry);
-        let raw_ext = extension_slice(name);
-        let ext: Cow<'a, str> = if raw_ext.is_empty() {
-            Cow::Borrowed("")
-        } else if raw_ext.is_ascii() {
-            Cow::Borrowed(extension_slice(lower_name))
-        } else {
-            Cow::Owned(raw_ext.to_ascii_lowercase())
-        };
-        let category_index = category_to_index(classify_extension(&ext));
+        let ext = extension_slice(lower_name);
+        let category_index = category_to_index(classify_extension(ext));
         increment_bucket(
             &mut self.category_counts,
             &mut self.category_bytes,
@@ -208,8 +201,8 @@ impl<'a> AnalyticsAccumulator<'a> {
             entry.size,
         );
 
-        let ext_key: Cow<'a, str> = if ext.is_empty() { Cow::Borrowed("(none)") } else { ext };
-        if let Some(ext_entry) = self.extension_totals.get_mut(ext_key.as_ref()) {
+        let ext_key = if ext.is_empty() { "(none)" } else { ext };
+        if let Some(ext_entry) = self.extension_totals.get_mut(ext_key) {
             ext_entry.0 += 1;
             ext_entry.1 = ext_entry.1.saturating_add(entry.size);
         } else {
@@ -386,7 +379,7 @@ fn build_category_breakdown(counts: &[u64; 9], bytes: &[u64; 9], total_size: u64
 
 /// Produce top extension breakdowns sorted by byte size and by file count.
 fn build_extension_breakdowns(
-    extension_totals: FastHashMap<Cow<'_, str>, (u64, u64)>,
+    extension_totals: FastHashMap<&str, (u64, u64)>,
     total_size: u64,
 ) -> (Vec<ExtensionBreakdown>, Vec<ExtensionBreakdown>) {
     let mut all_extensions: Vec<ExtensionBreakdown> = extension_totals
@@ -395,10 +388,10 @@ fn build_extension_breakdowns(
             let category = if extension == "(none)" {
                 FileCategory::Other
             } else {
-                classify_extension(&extension)
+                classify_extension(extension)
             };
             ExtensionBreakdown {
-                extension: extension.into_owned(),
+                extension: extension.to_string(),
                 category: category.as_str().to_string(),
                 file_count,
                 total_bytes,

@@ -713,7 +713,7 @@ and the tools stop queuing their changes, both without a message.
 
 ### 9. The in-memory index and its queries
 
-- [ ] **9.1** `filefind-common: lowercase an extension the same way for analytics and filters` (P3, traced)
+- [x] **9.1** `filefind-common: lowercase an extension the same way for analytics and filters` (P3, traced)
 
   `analytics.rs` (lines 195 to 202) keys an extension with non-ASCII letters by its ASCII lowercase form,
   and the filter in `web_search.rs` (lines 226 to 231 and 355 to 357)
