@@ -6107,6 +6107,11 @@ mod test_change_batch_equivalence {
         fs::write(root.join("new.txt"), "new").unwrap();
         fs::write(root.join("renamed.txt"), "renamed").unwrap();
         fs::write(root.join("modified.txt"), "longer contents").unwrap();
+        // NTFS copies the time of a changed directory to the listing of its parent when a handle of it closes,
+        // so the directories are opened here, and every replay then lists the same times.
+        for directory in ["incoming/sub", "incoming", "Stale", "short_lived"] {
+            fs::metadata(root.join(directory)).unwrap();
+        }
         let root_path = root.to_string_lossy().into_owned();
         let path = |relative: &str| format!("{root_path}\\{relative}");
         let drive_letter = root_path.chars().next().unwrap().to_ascii_uppercase();
