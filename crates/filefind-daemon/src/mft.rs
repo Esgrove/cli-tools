@@ -13,11 +13,17 @@
 
 use std::collections::HashMap;
 #[cfg(windows)]
+use std::os::windows::ffi::OsStrExt;
+#[cfg(windows)]
+use std::path::Path;
+#[cfg(any(windows, test))]
 use std::time::{Duration, SystemTime};
 
 #[cfg(windows)]
 use anyhow::Context;
 use anyhow::{Result, bail};
+#[cfg(windows)]
+use cli_tools_common::with_verbatim_prefix;
 use filefind_common::scope::has_system_component;
 use filefind_common::types::{FileEntry, IndexedVolume};
 use filefind_common::walk::{DEFAULT_METADATA_THREADS, FileMetadata, fill_file_metadata};
@@ -564,9 +570,14 @@ impl MftScanner {
     /// Read the size and the times of a file with one Windows API call.
     ///
     /// Returns the default when the file cannot be read.
+    /// The call gets the verbatim form of the path, since it fails for any other one of 260 characters or more.
     #[cfg(windows)]
     fn read_file_metadata(path: &str) -> FileMetadata {
-        let wide_path: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+        let wide_path: Vec<u16> = with_verbatim_prefix(Path::new(path))
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
 
         let mut file_data: WIN32_FILE_ATTRIBUTE_DATA = unsafe { std::mem::zeroed() };
 
@@ -2853,6 +2864,28 @@ mod test_file_metadata {
         assert_eq!(metadata.size, 1234);
         assert_eq!(metadata.created_time, Some(expected.created().unwrap()));
         assert_eq!(metadata.modified_time, Some(expected.modified().unwrap()));
+    }
+
+    #[test]
+    fn file_with_a_long_path_has_its_size_and_times() {
+        let tree = TempTree::new();
+        let mut path = tree.path().to_path_buf();
+        for _ in 0..6 {
+            path.push("d".repeat(50));
+        }
+        fs::create_dir_all(&path).unwrap();
+        path.push("episode.mkv");
+        fs::write(&path, [0_u8; 321]).unwrap();
+        let path_text = path.to_string_lossy().into_owned();
+        assert!(path_text.len() > 260, "{path_text}");
+
+        let metadata = MftScanner::read_file_metadata(&path_text);
+
+        assert_eq!(metadata.size, 321);
+        assert_eq!(
+            metadata.modified_time,
+            Some(fs::metadata(&path).unwrap().modified().unwrap())
+        );
     }
 
     #[test]

@@ -465,7 +465,7 @@ Every rescan also replaces the times that a live change stored.
 The daemon has no manifest that makes it long path aware, so a path of 260 characters or more fails and gives size 0.
 Live changes use `std::fs::metadata`, which handles long paths, and the next rescan sets the size back to 0.
 
-- [ ] **5.2** `filefind-daemon: read the size of a file with a long path`
+- [x] **5.2** `filefind-daemon: read the size of a file with a long path`
 
   Test on Windows: a `TempTree` file whose full path is longer than 260 characters has its real size and times.
   Fix: give the call the verbatim form of the path.
