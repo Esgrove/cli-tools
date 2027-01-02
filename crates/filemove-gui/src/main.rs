@@ -63,8 +63,8 @@ use crate::window_state::WindowState;
 /// Size of the window when nothing was saved.
 const DEFAULT_WINDOW_SIZE: (f32, f32) = (900.0, 560.0);
 
-/// Smallest size of the window.
-const MINIMUM_WINDOW_SIZE: (f32, f32) = (560.0, 240.0);
+/// Smallest size of the window, which leaves about 200 pixels for the paths of a job with all of its controls.
+const MINIMUM_WINDOW_SIZE: (f32, f32) = (720.0, 240.0);
 
 /// Number of days for which log files are kept.
 const LOG_FILE_COUNT: usize = 14;

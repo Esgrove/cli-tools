@@ -288,12 +288,15 @@ Update `crates/filemove-gui/README.md` in the task that changes keys or adds a w
 
 One commit each, in any order.
 
-- [ ] **4.9** `filemove-gui: keep the end of long paths`
+- [x] **4.9** `filemove-gui: keep the end of long paths`
 
   The sources and the target of a row truncate at the end, which cuts the name first.
   Truncate at the start or in the middle instead.
   The minimum window width of 560 pixels leaves about 30 pixels for the paths by the fixed widths in `job_list.rs`.
   Check that with the `snapshot` feature at the minimum size, and raise the minimum or let the numbers shrink.
+
+  Done by truncating at the start and raising the minimum to 720 pixels,
+  which the snapshot shows to leave about 200 pixels for the paths.
 
 - [ ] **4.10** `filemove-gui: label the time left, and add keys for a row`
 

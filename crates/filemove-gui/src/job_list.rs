@@ -118,10 +118,9 @@ fn render_paths(row: &JobRow, cx: &App) -> Div {
         .flex_col()
         .flex_1()
         .min_w_0()
-        .child(div().truncate().child(row.status.describe_sources()))
+        .child(path_line().child(row.status.describe_sources()))
         .child(
-            div()
-                .truncate()
+            path_line()
                 .text_sm()
                 .text_color(muted)
                 .child(row.status.target.display().to_string()),
@@ -144,6 +143,11 @@ fn render_paths(row: &JobRow, cx: &App) -> Div {
         .when_some(row.status.message.clone(), |paths, message| {
             paths.child(div().text_sm().text_color(color(palette(cx).danger)).child(message))
         })
+}
+
+/// A line for a path that loses its start when it is too long, since the names are at the end.
+fn path_line() -> Div {
+    div().overflow_hidden().whitespace_nowrap().text_ellipsis_start()
 }
 
 /// The rate, the bytes, and the files, one below the other.
