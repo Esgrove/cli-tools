@@ -52,6 +52,8 @@ and the root `AGENTS.md` for the general workspace rules.
   since two disks can take turns on one letter.
   A drive that gets a monitor while walk volumes are still stored for it is scanned at startup,
   which replaces them with the volume of the drive.
+- Only a drive with a volume in the index gets a monitor, at startup or after the scan that indexed it.
+  Until then the watcher has its configured paths, such as a mistyped directory on a present drive.
 - A drive whose journal fails while its volume is not mounted loses its monitor and gets no recovery scan.
   The daemon checks at the retry interval whether the drive is back,
   and starts the monitor again from the stored bookmark.

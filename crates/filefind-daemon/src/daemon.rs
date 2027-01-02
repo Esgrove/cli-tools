@@ -148,11 +148,11 @@ struct VolumeMonitor {
     /// USN monitor for NTFS volumes (None for non-NTFS).
     usn_monitor: Option<UsnMonitor>,
 
-    /// Index volume of the disk that is mounted, or `None` when the disk is not indexed.
+    /// Index volume of the disk that is mounted.
     ///
     /// Another disk can have been indexed at the same drive letter,
     /// so the bookmark and the entries of the journal records are read and written through this volume.
-    volume_id: Option<i64>,
+    volume_id: i64,
 
     /// Last processed USN for this volume.
     last_usn: i64,
@@ -605,14 +605,10 @@ impl Daemon {
             Ok(())
         };
         let mut failed_monitors = self.restart_usn_monitors(has_ntfs_volume, Self::start_usn_monitor);
-        let non_ntfs_paths = self.get_non_ntfs_paths();
-        // Keep a healthy file watcher alive across scans so events queued during the walk are retained and replayed,
-        // and register any newly available roots on the existing watcher.
-        if let Some(ref watcher) = self.file_watcher {
-            watcher.ensure_watches();
-        } else if !non_ntfs_paths.is_empty()
-            && let Err(error) = self.start_file_watcher(non_ntfs_paths)
-        {
+        // The scan may have indexed a drive that had no volume before.
+        let ntfs_drives = detect_ntfs_volumes();
+        self.start_missing_usn_monitors(&ntfs_drives, Self::start_usn_monitor);
+        if let Err(error) = self.arrange_file_watcher(self.non_ntfs_paths_for(&ntfs_drives)) {
             warn!("File watcher could not start: {error:#}");
             failed_monitors += 1;
         }
@@ -644,7 +640,7 @@ impl Daemon {
     fn restart_usn_monitors(
         &mut self,
         is_mounted: impl Fn(char) -> bool,
-        start_monitor: impl Fn(&mut Self, char) -> Result<()>,
+        start_monitor: impl Fn(&mut Self, char) -> Result<bool>,
     ) -> usize {
         let drives: BTreeSet<char> = self
             .volume_monitors
@@ -654,14 +650,20 @@ impl Daemon {
             .collect();
         for drive in drives {
             let previous = self.volume_monitors.remove(&drive);
-            if let Err(error) = start_monitor(self, drive) {
-                warn!("Could not restart USN monitor for {drive}: {error:#}");
-                self.failed_usn_drives.insert(drive);
-                if let Some(monitor) = previous {
-                    self.volume_monitors.insert(drive, monitor);
+            match start_monitor(self, drive) {
+                Ok(is_followed) => {
+                    if !is_followed {
+                        warn!("The disk at {drive}: is not indexed, so its changes are not followed");
+                    }
+                    self.failed_usn_drives.remove(&drive);
                 }
-            } else {
-                self.failed_usn_drives.remove(&drive);
+                Err(error) => {
+                    warn!("Could not restart USN monitor for {drive}: {error:#}");
+                    self.failed_usn_drives.insert(drive);
+                    if let Some(monitor) = previous {
+                        self.volume_monitors.insert(drive, monitor);
+                    }
+                }
             }
         }
         self.drop_absent_drives(is_mounted);
@@ -688,11 +690,12 @@ impl Daemon {
 
     /// Start the monitors of the absent drives that are mounted again, from their stored bookmarks.
     ///
-    /// A drive whose monitor does not start is mounted and failed, so it gets a recovery scan.
+    /// A drive whose monitor does not start is mounted and failed, so it gets a recovery scan,
+    /// and so does a drive that is back with a disk that is not indexed.
     fn restore_absent_drives(
         &mut self,
         is_mounted: impl Fn(char) -> bool,
-        start_monitor: impl Fn(&mut Self, char) -> Result<()>,
+        start_monitor: impl Fn(&mut Self, char) -> Result<bool>,
     ) {
         let returned: Vec<char> = self
             .absent_drives
@@ -703,9 +706,16 @@ impl Daemon {
         for drive in returned {
             info!("{drive}: is back");
             self.absent_drives.remove(&drive);
-            if let Err(error) = start_monitor(self, drive) {
-                warn!("Could not start USN monitor for {drive}: {error:#}");
-                self.failed_usn_drives.insert(drive);
+            match start_monitor(self, drive) {
+                Ok(true) => {}
+                Ok(false) => {
+                    info!("The disk at {drive}: is not indexed yet");
+                    self.failed_usn_drives.insert(drive);
+                }
+                Err(error) => {
+                    warn!("Could not start USN monitor for {drive}: {error:#}");
+                    self.failed_usn_drives.insert(drive);
+                }
             }
         }
         self.update_monitored_volumes_count();
@@ -739,58 +749,99 @@ impl Daemon {
     /// Start all monitors (USN Journal and file watcher).
     fn start_monitors(&mut self) {
         let ntfs_drives = detect_ntfs_volumes();
-        let configured_drives = configured_drives_for_paths(&self.config.daemon.paths, &ntfs_drives);
+        self.start_missing_usn_monitors(&ntfs_drives, Self::start_usn_monitor);
 
-        // Start USN monitors for all configured or auto-detected local NTFS drives.
-        for &drive_letter in &ntfs_drives {
+        if let Err(error) = self.arrange_file_watcher(self.non_ntfs_paths_for(&ntfs_drives)) {
+            warn!("File watcher could not start, will retry: {error:#}");
+            self.recovery_pending = true;
+        }
+    }
+
+    /// Start the USN monitors of the configured or auto-detected drives among `ntfs_drives` that have none.
+    ///
+    /// A drive whose monitor does not start is left to the file watcher.
+    fn start_missing_usn_monitors(
+        &mut self,
+        ntfs_drives: &[char],
+        start_monitor: impl Fn(&mut Self, char) -> Result<bool>,
+    ) {
+        let configured_drives = configured_drives_for_paths(&self.config.daemon.paths, ntfs_drives);
+        for &drive_letter in ntfs_drives {
             if !configured_drives.contains(&drive_letter) {
                 debug!("Skipping USN monitor for {drive_letter}:\\ (not in configured paths)");
                 continue;
             }
-            if let Err(error) = self.start_usn_monitor(drive_letter) {
-                warn!("Failed to start USN monitor for {drive_letter}:\\ - {error}");
+            if self.volume_monitors.contains_key(&drive_letter) || self.failed_usn_drives.contains(&drive_letter) {
+                continue;
             }
-        }
-
-        // Start the file watcher for the paths without a USN monitor if it was not armed before the initial scan,
-        // and widen it when a planned USN monitor failed to start, so that drive is still followed.
-        let non_ntfs_paths = self.non_ntfs_paths_for(&ntfs_drives);
-        let watcher_covers_paths = self
-            .file_watcher
-            .as_ref()
-            .is_some_and(|watcher| watcher.watches_exactly(&non_ntfs_paths));
-        if !watcher_covers_paths && !non_ntfs_paths.is_empty() {
-            if let Some(watcher) = self.file_watcher.take() {
-                info!("Watching the paths of drives whose USN monitor did not start");
-                watcher.stop();
-                self.watcher_receiver = None;
-            }
-            if let Err(error) = self.start_file_watcher(non_ntfs_paths) {
-                warn!("File watcher could not start, will retry: {error:#}");
-                self.recovery_pending = true;
+            match start_monitor(self, drive_letter) {
+                Ok(true) => {
+                    self.absent_drives.remove(&drive_letter);
+                }
+                Ok(false) => debug!("Skipping USN monitor for {drive_letter}:\\ (not indexed)"),
+                Err(error) if self.state == DaemonState::Starting => {
+                    warn!("Failed to start USN monitor for {drive_letter}:\\ - {error}");
+                }
+                Err(error) => debug!("USN monitor for {drive_letter}:\\ still does not start: {error:#}"),
             }
         }
     }
 
-    /// Start USN Journal monitor for a specific drive.
-    fn start_usn_monitor(&mut self, drive_letter: char) -> Result<()> {
-        let volume = self.mounted_volume(&read_volume_info(drive_letter)?.serial_number)?;
-        let volume_id = volume.as_ref().and_then(|volume| volume.id);
-        let last_usn = volume.and_then(|volume| volume.last_usn).unwrap_or(0);
+    /// Watch exactly `paths`, the paths that no USN monitor covers.
+    ///
+    /// A watcher that already does so stays alive, so the events queued during a scan are kept,
+    /// and registers the paths that have become available.
+    fn arrange_file_watcher(&mut self, paths: Vec<PathBuf>) -> Result<()> {
+        if let Some(ref watcher) = self.file_watcher {
+            if watcher.watches_exactly(&paths) {
+                watcher.ensure_watches();
+                return Ok(());
+            }
+            info!("Replacing the file watcher, since other paths are without a USN monitor");
+            watcher.stop();
+            self.file_watcher = None;
+            self.watcher_receiver = None;
+        }
+        if paths.is_empty() {
+            return Ok(());
+        }
+        self.start_file_watcher(paths)
+    }
+
+    /// Start the USN journal monitor of a drive, and return whether it follows the drive now.
+    ///
+    /// A drive that is not indexed is not followed, since its records have no entries to change.
+    fn start_usn_monitor(&mut self, drive_letter: char) -> Result<bool> {
+        let serial_number = read_volume_info(drive_letter)?.serial_number;
+        self.start_usn_monitor_with(drive_letter, &serial_number, |last_usn| {
+            UsnMonitor::new(drive_letter, last_usn).map(Some)
+        })
+    }
+
+    /// Start the monitor of a drive whose mounted disk has `serial_number`,
+    /// reading the journal through what `open_journal` returns for the stored bookmark.
+    fn start_usn_monitor_with(
+        &mut self,
+        drive_letter: char,
+        serial_number: &str,
+        open_journal: impl FnOnce(i64) -> Result<Option<UsnMonitor>>,
+    ) -> Result<bool> {
+        let Some(volume) = self.mounted_volume(serial_number)? else {
+            return Ok(false);
+        };
+        let Some(volume_id) = volume.id else {
+            return Ok(false);
+        };
+        let last_usn = volume.last_usn.unwrap_or(0);
 
         info!("Starting USN monitor for {drive_letter}:");
-
-        let usn_monitor = UsnMonitor::new(drive_letter, last_usn)?;
-
         let monitor = VolumeMonitor {
-            usn_monitor: Some(usn_monitor),
+            usn_monitor: open_journal(last_usn)?,
             volume_id,
             last_usn,
         };
-
         self.volume_monitors.insert(drive_letter, monitor);
-
-        Ok(())
+        Ok(true)
     }
 
     /// Find the indexed volume of the mounted disk with this serial number.
@@ -864,13 +915,14 @@ impl Daemon {
         self.non_ntfs_paths_for(&detect_ntfs_volumes())
     }
 
-    /// The configured or auto-detected paths that no USN monitor covers, now or once its drive is back,
+    /// The configured or auto-detected paths that no USN monitor covers, now or once its drive has recovered,
     /// using `detected_ntfs` as the fallback drive list when no paths are configured.
     fn non_ntfs_paths_for(&self, detected_ntfs: &[char]) -> Vec<PathBuf> {
         let monitored_drives: Vec<char> = self
             .volume_monitors
             .keys()
             .chain(&self.absent_drives)
+            .chain(&self.failed_usn_drives)
             .copied()
             .collect();
         paths_without_journal_for(&self.config.daemon.paths, detected_ntfs, &monitored_drives)
@@ -1570,7 +1622,7 @@ impl Daemon {
     fn drive_volume_id(&self, drive_letter: char) -> Option<i64> {
         self.volume_monitors
             .get(&drive_letter)
-            .and_then(|monitor| monitor.volume_id)
+            .map(|monitor| monitor.volume_id)
             .or_else(|| self.get_volume_id_for_path(Path::new(&format!("{drive_letter}:"))))
     }
 
@@ -2655,7 +2707,7 @@ mod tests {
             'C',
             VolumeMonitor {
                 usn_monitor: None,
-                volume_id: None,
+                volume_id: 1,
                 last_usn: 100,
             },
         );
@@ -2846,7 +2898,7 @@ mod tests {
             'C',
             VolumeMonitor {
                 usn_monitor: None,
-                volume_id: None,
+                volume_id: 1,
                 last_usn: 0,
             },
         );
@@ -2884,7 +2936,7 @@ mod tests {
             'C',
             VolumeMonitor {
                 usn_monitor: None,
-                volume_id: None,
+                volume_id: 1,
                 last_usn: 0,
             },
         );
@@ -2907,7 +2959,7 @@ mod tests {
             'C',
             VolumeMonitor {
                 usn_monitor: None,
-                volume_id: None,
+                volume_id: 1,
                 last_usn: 0,
             },
         );
@@ -2915,7 +2967,7 @@ mod tests {
             'D',
             VolumeMonitor {
                 usn_monitor: None,
-                volume_id: None,
+                volume_id: 1,
                 last_usn: 0,
             },
         );
@@ -3941,7 +3993,7 @@ mod tests {
     fn test_volume_monitor_without_usn() {
         let monitor = VolumeMonitor {
             usn_monitor: None,
-            volume_id: None,
+            volume_id: 1,
             last_usn: 0,
         };
         assert!(monitor.usn_monitor.is_none());
@@ -3952,7 +4004,7 @@ mod tests {
     fn test_volume_monitor_last_usn_tracking() {
         let mut monitor = VolumeMonitor {
             usn_monitor: None,
-            volume_id: None,
+            volume_id: 1,
             last_usn: 0,
         };
         monitor.last_usn = 12345;
@@ -4931,7 +4983,7 @@ mod test_auto_detected_drive_monitoring {
             'C',
             VolumeMonitor {
                 usn_monitor: None,
-                volume_id: None,
+                volume_id: 1,
                 last_usn: 0,
             },
         );
@@ -4941,7 +4993,7 @@ mod test_auto_detected_drive_monitoring {
             'D',
             VolumeMonitor {
                 usn_monitor: None,
-                volume_id: None,
+                volume_id: 1,
                 last_usn: 0,
             },
         );
@@ -6100,7 +6152,7 @@ mod test_journal_volumes {
             'D',
             VolumeMonitor {
                 usn_monitor: None,
-                volume_id: Some(second),
+                volume_id: second,
                 last_usn: 200,
             },
         );
@@ -6241,20 +6293,11 @@ mod test_absent_drives {
     }
 
     /// Start a monitor without a journal from the bookmark of the stored volume.
-    fn start_from_bookmark(daemon: &mut Daemon, drive: char) -> Result<()> {
-        let volume = daemon.mounted_volume("SERIAL")?.context("no volume")?;
-        daemon.volume_monitors.insert(
-            drive,
-            VolumeMonitor {
-                usn_monitor: None,
-                volume_id: volume.id,
-                last_usn: volume.last_usn.unwrap_or(0),
-            },
-        );
-        Ok(())
+    fn start_from_bookmark(daemon: &mut Daemon, drive: char) -> Result<bool> {
+        daemon.start_usn_monitor_with(drive, "SERIAL", |_| Ok(None))
     }
 
-    fn fail_to_start(_: &mut Daemon, _: char) -> Result<()> {
+    fn fail_to_start(_: &mut Daemon, _: char) -> Result<bool> {
         anyhow::bail!("no volume")
     }
 
@@ -6328,5 +6371,87 @@ mod test_absent_drives {
         assert_eq!(next_scan_after_an_hour(&daemon), Some(ScanReason::Recovery));
         assert_eq!(daemon.restart_usn_monitors(|_| true, start_from_bookmark), 0);
         assert!(daemon.failed_usn_drives.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod test_unindexed_drives {
+    use super::*;
+
+    const DELETE: u32 = 0x0000_0200;
+
+    fn start_serial(daemon: &mut Daemon, drive: char) -> Result<bool> {
+        daemon.start_usn_monitor_with(drive, "SERIAL", |_| Ok(None))
+    }
+
+    /// A daemon whose only configured path is a mistyped directory of a present drive.
+    fn daemon_with_mistyped_path() -> Daemon {
+        let mut config = Config::default();
+        config.daemon.paths = vec!["D:\\Mistyped".into()];
+        let mut daemon = Daemon::new(config, DaemonOptions::default());
+        daemon.database = Some(Arc::new(Database::open_in_memory().unwrap()));
+        daemon
+    }
+
+    #[test]
+    fn drive_without_a_volume_gets_no_monitor_and_no_scan() {
+        let mut daemon = daemon_with_mistyped_path();
+
+        daemon.start_missing_usn_monitors(&['D', 'E'], start_serial);
+
+        assert!(daemon.volume_monitors.is_empty());
+        assert!(!daemon.scan_conditions(false).needs_recovery);
+        assert_eq!(daemon.non_ntfs_paths_for(&['D']), [PathBuf::from("D:\\Mistyped")]);
+    }
+
+    #[test]
+    fn drive_follows_the_bookmark_of_the_scan_that_indexed_it() {
+        let mut daemon = daemon_with_mistyped_path();
+        daemon.start_missing_usn_monitors(&['D'], start_serial);
+        let database = Arc::clone(daemon.database.as_ref().unwrap());
+
+        let volume_id = database
+            .upsert_volume(&IndexedVolume::new("SERIAL".into(), "D:".into(), VolumeType::Ntfs))
+            .unwrap();
+        database.update_volume_usn(volume_id, 300).unwrap();
+        daemon.start_missing_usn_monitors(&['D', 'E'], start_serial);
+
+        assert_eq!(daemon.volume_monitors.len(), 1);
+        let monitor = &daemon.volume_monitors[&'D'];
+        assert_eq!((monitor.volume_id, monitor.last_usn), (volume_id, 300));
+        assert_eq!(daemon.non_ntfs_paths_for(&['D']), Vec::<PathBuf>::new());
+    }
+
+    #[test]
+    fn monitored_drive_whose_volume_was_removed_is_left_alone_after_one_scan() {
+        let mut daemon = daemon_with_mistyped_path();
+        let database = Arc::clone(daemon.database.as_ref().unwrap());
+        let volume_id = database
+            .upsert_volume(&IndexedVolume::new("SERIAL".into(), "D:".into(), VolumeType::Ntfs))
+            .unwrap();
+        assert!(start_serial(&mut daemon, 'D').unwrap());
+        database.delete_volume(volume_id).unwrap();
+        daemon.failed_usn_drives.insert('D');
+
+        assert_eq!(daemon.restart_usn_monitors(|_| true, start_serial), 0);
+
+        assert!(daemon.volume_monitors.is_empty());
+        assert!(!daemon.scan_conditions(false).needs_recovery);
+    }
+
+    #[test]
+    fn delete_record_without_a_volume_still_fails_its_batch() {
+        let daemon = daemon_with_mistyped_path();
+        let change = UsnChange {
+            usn: 1,
+            file_reference: 99,
+            parent_reference: 5,
+            name: "gone.txt".into(),
+            reason: DELETE,
+            attributes: 0x20,
+            is_directory: false,
+        };
+        let mut writes = daemon.begin_changes();
+        assert!(!daemon.delete_by_reference(&mut writes, 'D', change.file_reference));
     }
 }

@@ -157,7 +157,7 @@ The first delete record fails in `delete_by_reference` (lines 1061 to 1068), the
 and a clean rescan runs at once with no interval.
 The rescan cannot create the volume, the monitor starts at 0 again, and the next tick repeats it.
 
-- [ ] **2.2** `filefind-daemon: follow the journal only of a drive that is indexed`
+- [x] **2.2** `filefind-daemon: follow the journal only of a drive that is indexed`
 
   Tests: with `paths` holding a missing directory on a present drive, no monitor starts for that drive,
   and a delete record for a drive without a volume row requests no scan.
