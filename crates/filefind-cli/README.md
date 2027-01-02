@@ -30,7 +30,8 @@ Usage: filefind [OPTIONS] [PATTERNS]... [COMMAND]
 Commands:
   stats       Show index statistics
   volumes     List all indexed volumes
-  duplicates  Find duplicate files (same name ignoring extension, case-insensitive)
+  duplicates  Find duplicate files (same name ignoring extension and case by default)
+  web         Launch the local web dashboard
   completion  Generate shell completion scripts
   help        Print this message or the help of the given subcommand(s)
 
@@ -112,6 +113,25 @@ Options:
   -H, --hash             Group same-size files by a BLAKE3 hash of their contents
   -v, --verbose          Print verbose output
   -h, --help             Print help (see more with '--help')
+```
+
+#### web
+
+Launch the local web dashboard, or open the one that is already running.
+It reads from the daemon when that is running, and from the index database otherwise:
+
+```
+Launch the local web dashboard
+
+Usage: filefind web [OPTIONS]
+
+Options:
+  -H, --host <HOST>  Interface to bind to (defaults to [web].host or 127.0.0.1)
+  -p, --port <PORT>  TCP port to listen on (defaults to [web].port or 7878)
+  -n, --no-open      Do not open the dashboard automatically in the default browser
+  -R, --read-only    Disable file move and trash endpoints for this session
+  -v, --verbose      Print verbose output
+  -h, --help         Print help
 ```
 
 #### completion

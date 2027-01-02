@@ -833,7 +833,7 @@ The rollback cannot be interrupted, and the only copy of the file is on the othe
   Test: a copy that is aborted between chunks leaves the source and no partial file, and the message says so.
   Fix: correct the message, `README.md` (line 259), and the moving section of `crates/filefind-cli/AGENTS.md`.
 
-- [ ] **10.6** `filefind-cli: describe the web command in the README` (P3, traced)
+- [x] **10.6** `filefind-cli: describe the web command in the README` (P3, traced)
 
   The usage block of `crates/filefind-cli/README.md` (lines 30 to 35) lacks `web`
   and has an old description of `duplicates`. The root `README.md` is current.
