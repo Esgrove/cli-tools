@@ -281,6 +281,28 @@ fn the_index_mode_walks_a_root_outside_the_index() {
 }
 
 #[test]
+fn the_index_mode_walks_a_root_that_is_not_among_the_configured_paths() {
+    let tree = TempTree::new();
+    let indexed_file = tree.file_with("media/Indexed.Only.mp4", "indexed");
+    tree.file_with("downloads/a/Some.Show.mp4", "one");
+    tree.file_with("downloads/b/Some.Show.mkv", "two");
+    let home = TempTree::new();
+    let index = IndexFixture::create(&home.join("filefind.redb"), tree.path(), &[indexed_file]);
+    let media = format!("{:?}", tree.join("media").to_string_lossy());
+    let config = home.file_with("filefind.toml", format!("[daemon]\npaths = [{media}]\n"));
+    let mut environment = index.environment();
+    environment[1].1 = config.into_os_string();
+    let root = tree.join("downloads").to_string_lossy().into_owned();
+
+    let output = dupefind_with_environment(&[&root, "-I", "-r", "-p"], &environment);
+
+    let text = output_text(&output);
+    assert!(output.status.success(), "{text}");
+    assert!(text.contains("filefind index does not cover"), "{text}");
+    assert!(text.contains("Some.Show"), "{text}");
+}
+
+#[test]
 fn the_index_mode_walks_a_directory_the_daemon_excludes() {
     let tree = TempTree::new();
     tree.file_with("library/skipped/Some.Movie.1080p.mp4", "one");

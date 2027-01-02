@@ -535,7 +535,7 @@ takes a root as covered when its volume is online and the root is not excluded.
 With `paths = ["C:\\Media"]` the volume is "C:", so `C:\Downloads` counts as covered and returns no files.
 `dupefind --index` walks only the uncovered roots and treats the directory as empty.
 
-- [ ] **6.1** `filefind-common: walk a root that is outside the configured paths`
+- [x] **6.1** `filefind-common: walk a root that is outside the configured paths`
 
   Tests with a non-empty `config.daemon.paths`, which no test of the file has today:
 

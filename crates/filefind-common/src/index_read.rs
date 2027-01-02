@@ -98,7 +98,7 @@ pub fn read_index_files_with_config(config: &UserConfig, roots: &[PathBuf]) -> R
         let root_string = path_to_utf8(&absolute_root)?;
         let is_covered = find_volume_id_for_path(root_string, &volumes)
             .and_then(|volume_id| volumes.iter().find(|volume| volume.id == Some(volume_id)))
-            .is_some_and(|volume| volume.is_online && !scope.is_excluded(root_string, Some(&volume.mount_point)));
+            .is_some_and(|volume| volume.is_online && scope.is_included(root_string, Some(&volume.mount_point)));
         if !is_covered {
             indexed.uncovered_roots.push(root.clone());
             continue;
@@ -344,6 +344,39 @@ mod test_read_index_files_with_config {
         assert_eq!(
             read(&[index.path("online/media")]),
             (vec!["two.txt".to_string()], vec![])
+        );
+    }
+
+    #[test]
+    fn only_roots_inside_the_configured_paths_are_covered() {
+        let index = TestIndex::new();
+        index.insert(
+            index.online_volume_id,
+            &["online/media/one.txt", "online/media/shows/two.txt"],
+        );
+        let mut config = index.config();
+        config.daemon.paths = vec![path_string(&index.path("online/media"))];
+        let read = |roots: &[PathBuf]| {
+            let indexed = read_index_files_with_config(&config, roots).unwrap();
+            let mut names: Vec<String> = indexed.files.into_iter().map(|entry| entry.name).collect();
+            names.sort();
+            (names, indexed.uncovered_roots)
+        };
+        let beside = index.path("online/downloads");
+        let above = index.path("online");
+        let media = index.path("online/media");
+        let shows = index.path("online/media/shows");
+
+        assert_eq!(read(std::slice::from_ref(&beside)), (vec![], vec![beside.clone()]));
+        assert_eq!(read(std::slice::from_ref(&above)), (vec![], vec![above.clone()]));
+        assert_eq!(read(std::slice::from_ref(&shows)), (vec!["two.txt".into()], vec![]));
+        assert_eq!(
+            read(&[beside.clone(), media.clone()]),
+            (vec!["one.txt".into(), "two.txt".into()], vec![beside])
+        );
+        assert_eq!(
+            read(&[media, above.clone()]),
+            (vec!["one.txt".into(), "two.txt".into()], vec![above])
         );
     }
 
