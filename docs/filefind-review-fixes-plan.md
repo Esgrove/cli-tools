@@ -745,7 +745,7 @@ and the tools stop queuing their changes, both without a message.
   Fix: fold the final sigma to the plain one in the lowercased names and in the needle.
   The stored lowercase arenas change, so check the benchmarks in `benches/database.rs` for a regression.
 
-- [ ] **9.5** `filefind-common: compare a Unix path prefix with its letter case` (P3, traced)
+- [x] **9.5** `filefind-common: compare a Unix path prefix with its letter case` (P3, traced)
 
   The `path_prefix` filter (`web_search.rs`, lines 468 to 499) lowercases the prefix
   and compares it with the lowercased path also for Unix paths, which the explorer keeps apart by case.

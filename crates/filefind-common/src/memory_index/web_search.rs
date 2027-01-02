@@ -343,7 +343,7 @@ impl MemoryIndex {
         }
 
         if let Some(prefix) = normalized_prefix
-            && !path_has_prefix_boundary(self.lower_full_path_str(entry), prefix)
+            && !self.has_path_prefix(entry, prefix)
         {
             return false;
         }
@@ -392,6 +392,18 @@ impl MemoryIndex {
         }
 
         true
+    }
+
+    /// Return whether `entry` is the normalized `prefix` or lies below it.
+    ///
+    /// A Unix path is compared with its letter case, as the directory explorer does, and a Windows path without.
+    fn has_path_prefix(&self, entry: &CompactEntry, prefix: &str) -> bool {
+        let path = if crate::scope::is_unix_path_key(prefix) {
+            self.full_path_str(entry)
+        } else {
+            self.lower_full_path_str(entry)
+        };
+        path_has_prefix_boundary(path, prefix)
     }
 
     /// Compare two entry slots according to the requested [`WebSortField`] and [`WebSortDirection`].
@@ -464,19 +476,16 @@ fn tokenize_query(query: &str) -> Vec<String> {
     tokens
 }
 
-/// Normalize a path prefix for case-insensitive component boundary checks.
+/// Normalize a path prefix for component boundary checks, a Windows prefix in lowercase.
 fn normalize_prefix_for_match(prefix: &str) -> String {
-    let lower = lowercase_for_search(prefix);
-    if lower == "/" {
-        return lower;
-    }
-    if crate::scope::is_unix_path_key(&lower) {
-        let trimmed = lower.trim_end_matches('/');
+    if crate::scope::is_unix_path_key(prefix) {
+        let trimmed = prefix.trim_end_matches('/');
         if trimmed.is_empty() {
             return "/".to_string();
         }
         return trimmed.to_string();
     }
+    let lower = lowercase_for_search(prefix);
     let trimmed = lower.trim_end_matches(['\\', '/']);
     if matches!(trimmed.as_bytes(), [letter, b':'] if letter.is_ascii_alphabetic()) {
         return format!("{trimmed}\\");
@@ -484,34 +493,33 @@ fn normalize_prefix_for_match(prefix: &str) -> String {
     trimmed.to_string()
 }
 
-/// Return whether `lower_path` equals or lies beneath `lower_prefix` on a path separator boundary.
-fn path_has_prefix_boundary(lower_path: &str, lower_prefix: &str) -> bool {
-    if lower_prefix == "/" {
-        return lower_path.starts_with('/');
+/// Return whether `path` equals or lies beneath `prefix` on a path separator boundary.
+///
+/// Both are in lowercase for a Windows prefix, and keep their letter case for a Unix one.
+fn path_has_prefix_boundary(path: &str, prefix: &str) -> bool {
+    if prefix == "/" {
+        return path.starts_with('/');
     }
-    if crate::scope::is_unix_path_key(lower_prefix) {
-        if lower_path == lower_prefix {
+    if crate::scope::is_unix_path_key(prefix) {
+        if path == prefix {
             return true;
         }
-        return lower_path
-            .strip_prefix(lower_prefix)
-            .is_some_and(|rest| rest.starts_with('/'));
+        return path.strip_prefix(prefix).is_some_and(|rest| rest.starts_with('/'));
     }
-    if let Some(stem) = lower_prefix.strip_suffix('\\') {
-        return lower_path
+    if let Some(stem) = prefix.strip_suffix('\\') {
+        return path
             .strip_prefix(stem)
             .is_some_and(|rest| rest.starts_with('\\') || rest.starts_with('/'));
     }
-    if let Some(stem) = lower_prefix.strip_suffix('/') {
-        return lower_path
+    if let Some(stem) = prefix.strip_suffix('/') {
+        return path
             .strip_prefix(stem)
             .is_some_and(|rest| rest.starts_with('/') || rest.starts_with('\\'));
     }
-    if lower_path == lower_prefix {
+    if path == prefix {
         return true;
     }
-    lower_path
-        .strip_prefix(lower_prefix)
+    path.strip_prefix(prefix)
         .is_some_and(|rest| rest.starts_with('\\') || rest.starts_with('/'))
 }
 
@@ -566,6 +574,38 @@ mod test_memory_index_web_search {
                 .unwrap();
             assert_eq!(page.total_matches, 2, "{extension}");
         }
+    }
+
+    #[test]
+    fn a_path_prefix_keeps_its_letter_case_only_on_unix_paths() {
+        let mut index = sample_index();
+        index.upsert_files(&[
+            make_entry(1, "/r/A/A.txt", "A.txt", 10, false, 0),
+            make_entry(1, "/r/a/a.txt", "a.txt", 20, false, 0),
+        ]);
+        let paths = |prefix: &str| -> Vec<String> {
+            index
+                .search_filtered(&WebSearchFilter {
+                    path_prefix: Some(prefix.to_string()),
+                    sort_by: WebSortField::Path,
+                    sort_dir: WebSortDirection::Asc,
+                    ..WebSearchFilter::default()
+                })
+                .unwrap()
+                .entries
+                .into_iter()
+                .map(|entry| entry.full_path)
+                .collect()
+        };
+
+        assert_eq!(paths("/r/A"), ["/r/A/A.txt"]);
+        assert_eq!(paths("/r/a/"), ["/r/a/a.txt"]);
+        assert_eq!(paths("/r").len(), 2);
+        assert_eq!(paths("/").len(), 2);
+        assert_eq!(paths("/R"), Vec::<String>::new());
+        let movies = paths(r"C:\Movies");
+        assert!(movies.len() > 1);
+        assert_eq!(paths(r"c:\MOVIES"), movies);
     }
 
     #[test]
@@ -719,7 +759,7 @@ mod test_memory_index_web_search {
     fn prefix_normalization_and_boundary_matching_handle_unix_and_windows_roots() {
         assert_eq!(normalize_prefix_for_match("/"), "/");
         assert_eq!(normalize_prefix_for_match("///"), "/");
-        assert_eq!(normalize_prefix_for_match("/Media/Movies/"), "/media/movies");
+        assert_eq!(normalize_prefix_for_match("/Media/Movies/"), "/Media/Movies");
         assert_eq!(normalize_prefix_for_match("C:"), r"c:\");
         assert_eq!(normalize_prefix_for_match(r"C:\Media\"), r"c:\media");
 
