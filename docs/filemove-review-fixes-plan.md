@@ -342,6 +342,10 @@ One commit each, in any order.
   Check the layout once with the `snapshot` feature as `crates/filemove-gui/AGENTS.md` describes,
   and run `cargo clippy -p cli-tools-filemove-gui --features snapshot --all-targets -- -Dwarnings`.
 
+  Everything for macOS is done: the commands above, the layout at the smallest window size, and the snapshot lints.
+  `cargo clippy` for the Windows target passes too, but nothing has run on Windows.
+  Still to do there are the filemove tests, pasting files (4.4), and the flashing taskbar button (4.5).
+
 ## Order of work
 
 Task 1 first, since it is the only normal defect and needs macOS.

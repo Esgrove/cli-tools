@@ -259,7 +259,7 @@ fn states(fixture: &Fixture) -> Vec<JobState> {
 #[gpui_kit::test]
 async fn all_jobs_are_paused_and_continued(cx: &mut TestAppContext) {
     let (fixture, gate) = Fixture::with_one_job_at_a_time(cx);
-    let [first, _, third, fourth] = queue_of_four(&fixture, cx).await;
+    let [first, second, third, fourth] = queue_of_four(&fixture, cx).await;
     fixture.drive(cx, |window, cx| window.click(of_job(STOP, third), cx));
     fixture.wait_for_state(cx, third, JobState::Cancelled).await;
 
@@ -282,6 +282,9 @@ async fn all_jobs_are_paused_and_continued(cx: &mut TestAppContext) {
             .iter()
             .all(|state| matches!(state, JobState::Running | JobState::Waiting))
     );
+    // Only the job that ran before goes on at once, since no other one was started by the pause.
+    assert_eq!(fixture.job(first).state, JobState::Running);
+    assert_eq!(fixture.job(second).state, JobState::Waiting);
     gate.open();
     for id in [first, third, fourth] {
         fixture.wait_for_state(cx, id, JobState::Finished).await;
@@ -313,10 +316,12 @@ async fn a_job_is_paused_continued_and_removed_with_the_keyboard(cx: &mut TestAp
     fixture.wait_for_state(cx, id, JobState::Running).await;
     fixture.drive(cx, |window, cx| {
         window.click(of_job(JOB_ROW, id), cx);
-        // A job that has not ended stays.
+        // A job that has not ended stays, and other shortcuts are left alone.
         window.press("delete", cx);
-        window.press("space", cx);
+        window.press("shift-space", cx);
     });
+    assert_eq!(fixture.job(id).state, JobState::Running);
+    fixture.drive(cx, |window, cx| window.press("space", cx));
     assert_eq!(fixture.job(id).state, JobState::Paused);
     fixture.drive(cx, |window, cx| window.press("space", cx));
     assert_eq!(fixture.job(id).state, JobState::Running);
@@ -335,9 +340,39 @@ async fn a_job_is_paused_continued_and_removed_with_the_keyboard(cx: &mut TestAp
     fixture.wait_for_state(cx, id, JobState::Finished).await;
     fixture.drive(cx, |window, cx| {
         window.click(of_job(JOB_ROW, id), cx);
-        window.press("delete", cx);
+        // A finished job has nothing to continue, and only the keys for it remove a job.
+        window.press("space", cx);
+        window.press("a", cx);
     });
+    assert_eq!(fixture.job(id).state, JobState::Finished);
+    // No key sent a command that the queue refused.
+    assert_eq!(fixture.view.read_with(cx, |view, _| view.error.clone()), None);
+    fixture.drive(cx, |window, cx| window.press("delete", cx));
     assert_eq!(fixture.queue.jobs(), []);
+}
+
+#[gpui_kit::test]
+async fn the_choice_for_all_files_lasts_as_long_as_the_question(cx: &mut TestAppContext) {
+    let fixture = Fixture::new(cx);
+    fixture.tree.file_with("to/one.txt", "existing");
+    let id = fixture.copy(&["one.txt"]);
+    fixture
+        .wait_for(cx, move |window, _| window.try_find(of_job(APPLY_TO_ALL, id)).is_some())
+        .await;
+    fixture.drive(cx, |window, cx| window.click(of_job(APPLY_TO_ALL, id), cx));
+
+    // A change of another job keeps it.
+    fixture.copy(&["two.txt"]);
+    let view = fixture.view.clone();
+    fixture.wait_for(cx, move |_, cx| view.read(cx).rows.len() == 2).await;
+    fixture.drive(cx, |window, _| {
+        assert_eq!(window.find(of_job(APPLY_TO_ALL, id)).checked(), Some(true));
+    });
+
+    // A job that is stopped takes its question away without an answer.
+    fixture.drive(cx, |window, cx| window.click(of_job(STOP, id), cx));
+    fixture.wait_for_state(cx, id, JobState::Cancelled).await;
+    assert!(fixture.view.read_with(cx, |view, _| view.apply_to_all.is_empty()));
 }
 
 #[gpui_kit::test]

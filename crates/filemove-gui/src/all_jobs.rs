@@ -94,7 +94,7 @@ impl AppView {
             .map(JobRow::id)
             .collect();
         if command == AllJobs::Pause {
-            // A waiting job would start as soon as the one before it is paused.
+            // A waiting job that gives way to one above it could start when that one is paused.
             jobs.reverse();
         }
         let results = jobs
