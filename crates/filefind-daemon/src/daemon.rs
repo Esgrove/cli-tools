@@ -1542,9 +1542,23 @@ impl Daemon {
     /// The walk can take long, so the open write transaction is committed once it reaches its time limit,
     /// and the entries found are written after the walk.
     fn index_directory_descendants(&self, writes: &mut ChangeBatch, volume_id: i64, root_dir: &Path) -> bool {
+        self.index_directory_descendants_with(writes, volume_id, root_dir, |directory| std::fs::read_dir(directory))
+    }
+
+    /// Walk and index the descendants of an incoming directory, listing each directory with `read_directory`.
+    ///
+    /// A directory or an entry that cannot be read is skipped with a warning, as a scan does,
+    /// since a scan could not read it either.
+    /// Temporary directories often disappear between their listing and their own read.
+    fn index_directory_descendants_with(
+        &self,
+        writes: &mut ChangeBatch,
+        volume_id: i64,
+        root_dir: &Path,
+        read_directory: impl Fn(&Path) -> std::io::Result<std::fs::ReadDir>,
+    ) -> bool {
         let mut stack = vec![root_dir.to_path_buf()];
         let mut batch = Vec::new();
-        let mut ok = true;
         // Walked entries on NTFS store their file references,
         // so journal records of changes inside walked folders resolve their parent through the index.
         let reads_references = self
@@ -1554,19 +1568,21 @@ impl Daemon {
 
         while let Some(current_dir) = stack.pop() {
             writes.flush_if_due();
-            let entries = match std::fs::read_dir(&current_dir) {
+            let entries = match read_directory(&current_dir) {
                 Ok(entries) => entries,
                 Err(error) => {
                     warn!("Could not walk incoming directory {}: {}", current_dir.display(), error);
-                    ok = false;
                     continue;
                 }
             };
 
             for entry_result in entries {
-                let Ok(dir_entry) = entry_result else {
-                    ok = false;
-                    continue;
+                let dir_entry = match entry_result {
+                    Ok(dir_entry) => dir_entry,
+                    Err(error) => {
+                        warn!("Could not read an entry of {}: {}", current_dir.display(), error);
+                        continue;
+                    }
                 };
                 let child_path = dir_entry.path();
                 let Some(child_str) = child_path.to_str() else {
@@ -1595,7 +1611,7 @@ impl Daemon {
         }
 
         if batch.is_empty() {
-            return ok;
+            return true;
         }
         // The entries inserted before a failed one stay in the index, in the database and in memory.
         if let Err(failure) = writes.insert_files_until_error(&batch) {
@@ -1615,7 +1631,7 @@ impl Daemon {
             }
             return false;
         }
-        ok
+        true
     }
 
     /// The index volume that the journal records of `drive_letter` are about.
@@ -6453,5 +6469,91 @@ mod test_unindexed_drives {
         };
         let mut writes = daemon.begin_changes();
         assert!(!daemon.delete_by_reference(&mut writes, 'D', change.file_reference));
+    }
+}
+
+#[cfg(test)]
+mod test_unreadable_incoming_directories {
+    use std::fs;
+
+    use cli_tools_common::test_support::TempTree;
+
+    use super::*;
+
+    /// A daemon that indexes the tree at `root` as one walked volume, and the id of the volume.
+    fn daemon_for(root: &Path) -> (Daemon, i64) {
+        let root = root.to_string_lossy().into_owned();
+        let mut config = Config::default();
+        config.daemon.paths = vec![root.clone()];
+        let mut daemon = Daemon::new(config, DaemonOptions::default());
+        let database = Database::open_in_memory().unwrap();
+        let volume_id = database
+            .upsert_volume(&IndexedVolume::new_walked(&root, VolumeType::Local))
+            .unwrap();
+        daemon.database = Some(Arc::new(database));
+        daemon.build_path_cache().unwrap();
+        (daemon, volume_id)
+    }
+
+    fn incoming_tree() -> TempTree {
+        let tree = TempTree::new();
+        for directory in ["incoming/gone", "incoming/kept"] {
+            fs::create_dir_all(tree.path().join(directory)).unwrap();
+            fs::write(tree.path().join(directory).join("file.txt"), "text").unwrap();
+        }
+        tree
+    }
+
+    fn is_indexed(daemon: &Daemon, path: &Path) -> bool {
+        let database = daemon.database.as_ref().unwrap();
+        database.get_file_by_path(&path.to_string_lossy()).unwrap().is_some()
+    }
+
+    #[test]
+    fn subdirectory_that_is_gone_when_it_is_read_is_skipped() {
+        let tree = incoming_tree();
+        let (daemon, volume_id) = daemon_for(tree.path());
+        let incoming = tree.path().join("incoming");
+        let mut writes = daemon.begin_changes();
+
+        let handled = daemon.index_directory_descendants_with(&mut writes, volume_id, &incoming, |directory| {
+            if directory.ends_with("gone") {
+                fs::remove_dir_all(directory)?;
+            }
+            fs::read_dir(directory)
+        });
+
+        assert!(handled);
+        assert!(writes.finish());
+        assert!(is_indexed(&daemon, &incoming.join("kept").join("file.txt")));
+        assert!(!is_indexed(&daemon, &incoming.join("gone").join("file.txt")));
+    }
+
+    #[test]
+    fn unreadable_root_of_the_incoming_tree_counts_as_handled() {
+        let tree = incoming_tree();
+        let (daemon, volume_id) = daemon_for(tree.path());
+        let mut writes = daemon.begin_changes();
+
+        assert!(daemon.index_directory_descendants(&mut writes, volume_id, &tree.path().join("missing")));
+        assert!(writes.finish());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn subdirectory_that_denies_access_requests_no_scan() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tree = incoming_tree();
+        let (daemon, _) = daemon_for(tree.path());
+        let incoming = tree.path().join("incoming");
+        let denied = incoming.join("gone");
+        fs::set_permissions(&denied, fs::Permissions::from_mode(0o000)).unwrap();
+
+        let handled = daemon.apply_change_event(FileChangeEvent::Created(incoming.clone()), None);
+
+        fs::set_permissions(&denied, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(handled);
+        assert!(is_indexed(&daemon, &incoming.join("kept").join("file.txt")));
     }
 }

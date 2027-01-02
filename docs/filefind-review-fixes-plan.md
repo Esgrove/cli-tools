@@ -175,7 +175,7 @@ The drive then counts as failed, or the watcher sets `recovery_pending`, and eve
 A directory that is removed between its listing and its read does this, as temporary and build trees do all day.
 The scanner skips such a directory with a warning, so the recovery scan ends in the state the walk was already in.
 
-- [ ] **2.3** `filefind-daemon: skip an unreadable directory of an incoming tree`
+- [x] **2.3** `filefind-daemon: skip an unreadable directory of an incoming tree`
 
   Tests: an incoming tree with one subdirectory that is gone when it is read, and on Unix one that denies access.
   The readable entries are indexed, the handler reports success, and no scan is requested.
