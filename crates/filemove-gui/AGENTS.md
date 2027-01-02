@@ -18,6 +18,7 @@ See the root `AGENTS.md` for the general workspace rules, and `/update-gpui-kit`
 - `job_paths.rs` - The paths in the file list, relative to the directories of the job, without any drawing
 - `job_list.rs` - Drawing the rows of the job list
 - `job_controls.rs` - The buttons and the options of a job
+- `file_manager.rs` - Opening the target of a job and showing its files in the file manager
 - `file_table.rs` - The files of one job as a table below its row
 - `conflict_panel.rs` - The question about a file whose target exists
 - `job_order.rs` - Moving waiting jobs by dragging, by the menu of a row, and by its keys
@@ -41,7 +42,8 @@ See the root `AGENTS.md` for the general workspace rules, and `/update-gpui-kit`
 - The UI thread never touches the file system, since a dead share can block a single metadata call for half a minute.
 - `assets/icon.ico` is generated from `assets/icon.svg` with
   `magick -background none icon.svg -define icon:auto-resize=256,128,64,48,32,24,16 icon.ico`.
-- Actions the window does not run in tests, minimizing and quitting, go through `closing::WindowActions`.
+- Actions the window does not run in tests, minimizing, quitting, and starting the file manager,
+  go through `closing::WindowActions`.
 
 ## Checking the layout
 

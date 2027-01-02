@@ -136,6 +136,12 @@ pub fn fill_row_menu(menu: PopupMenu, row: RowMenu, view: &WeakEntity<AppView>) 
     if can_resume {
         menu = menu.item(entry("Continue", JobCommand::Resume));
     }
+    let opened = view.clone();
+    menu = menu
+        .item(PopupMenuItem::new("Open the target folder").on_click(move |_, _, cx| {
+            let _ = opened.update(cx, |view, cx| view.open_target(id, cx));
+        }))
+        .separator();
     menu.item(if is_final {
         entry("Remove from the list", JobCommand::Remove)
     } else {

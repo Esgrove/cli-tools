@@ -266,7 +266,7 @@ Update `crates/filemove-gui/README.md` in the task that changes keys or adds a w
   "Remove finished" takes finished jobs only, and leaves cancelled and failed ones.
   Test each entry on a fixture with jobs in several states.
 
-- [ ] **4.7** `filemove-gui: open the target folder and show a file`
+- [x] **4.7** `filemove-gui: open the target folder and show a file`
 
   Add "Open the target folder" to the menu of a row, and "Show in the file manager" for the source
   and the target to a menu of the file table rows.

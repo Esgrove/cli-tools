@@ -11,6 +11,7 @@ use cli_tools_common::format_size;
 use cli_tools_filemove::{FileOutcome, JobCommand, JobFile, JobFileState, JobId, JobQueue, PlannedFile};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
+use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::component::table::{Column, DataTable, TableDelegate, TableState};
 use gpui_kit::component::{ActiveTheme as _, IconName, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -412,6 +413,30 @@ impl TableDelegate for FileDelegate {
             })
             .child(text)
             .into_any_element()
+    }
+
+    fn context_menu(
+        &mut self,
+        row: usize,
+        menu: PopupMenu,
+        _: &mut Window,
+        _: &mut Context<TableState<Self>>,
+    ) -> PopupMenu {
+        let Some(file) = self.file(row) else {
+            return menu;
+        };
+        [
+            ("Show the source in the file manager", file.source),
+            ("Show the target in the file manager", file.target),
+        ]
+        .into_iter()
+        .fold(menu, |menu, (label, path)| {
+            let (view, path) = (self.view.clone(), path.to_path_buf());
+            menu.item(PopupMenuItem::new(label).on_click(move |_, _, cx| {
+                // The view is gone only when the window closes.
+                let _ = view.update(cx, |view, cx| view.reveal(path.clone(), cx));
+            }))
+        })
     }
 
     fn render_empty(&mut self, _: &mut Window, cx: &mut Context<TableState<Self>>) -> impl IntoElement {

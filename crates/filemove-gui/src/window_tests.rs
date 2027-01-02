@@ -28,7 +28,7 @@ use gpui_kit::{
 use crate::closing::QUIT_KEYS;
 use crate::control_ids::{
     ANSWER_OVERWRITE, ANSWER_SKIP, APPLY_TO_ALL, COPY_PROBLEMS, COPY_SELECTION, DRIVE_TYPE, EMPTY_HINT, FILES, HANDLE,
-    JOB_ROW, MAIN_MENU, MAX_JOBS, MOVE_SELECTION, NEVER_ASK, ONLY_PROBLEMS, PAUSE, QUIT_NOW, REMOVE, REMOVE_FILE,
+    JOB_ROW, MAIN_MENU, MAX_JOBS, MENU, MOVE_SELECTION, NEVER_ASK, ONLY_PROBLEMS, PAUSE, QUIT_NOW, REMOVE, REMOVE_FILE,
     RESUME, RETRY, SETTINGS, STOP, UNATTENDED, VERIFICATION, VERIFY, WHOLE_TEXT, file_cell, limit_control, of_job,
 };
 #[cfg(windows)]
@@ -414,6 +414,36 @@ async fn files_with_the_same_name_are_told_apart(cx: &mut TestAppContext) {
     fixture.drive(cx, |window, cx| window.hover(file_cell(0, 0), cx));
     let tooltip = tooltip(&fixture, cx).unwrap();
     assert!(tooltip.starts_with(&clips.display().to_string()), "{tooltip}");
+}
+
+#[gpui_kit::test]
+async fn the_target_and_the_files_are_shown_in_the_file_manager(cx: &mut TestAppContext) {
+    let fixture = Fixture::new(cx);
+    let id = fixture.copy(&["one.txt"]);
+    fixture.wait_for_state(cx, id, JobState::Finished).await;
+    fixture.choose(cx, of_job(MENU, id), "Open the target folder");
+    assert_eq!(*fixture.closing.opened.lock().unwrap(), [fixture.tree.join("to")]);
+
+    fixture.drive(cx, |window, cx| window.click(of_job(FILES, id), cx));
+    for label in [
+        "Show the source in the file manager",
+        "Show the target in the file manager",
+    ] {
+        fixture.drive(cx, |window, cx| window.right_click(file_cell(0, 0), cx));
+        fixture.choose_entry(cx, label);
+    }
+    assert_eq!(
+        *fixture.closing.revealed.lock().unwrap(),
+        [fixture.tree.join("from/one.txt"), fixture.tree.join("to/one.txt")]
+    );
+
+    // A file that is gone is not shown, and the window says so.
+    std::fs::remove_file(fixture.tree.join("to/one.txt")).unwrap();
+    fixture.drive(cx, |window, cx| window.right_click(file_cell(0, 0), cx));
+    fixture.choose_entry(cx, "Show the target in the file manager");
+    assert_eq!(fixture.closing.revealed.lock().unwrap().len(), 2);
+    let error = fixture.view.read_with(cx, |view, _| view.error.clone()).unwrap();
+    assert!(error.starts_with("Failed to show "), "{error}");
 }
 
 #[gpui_kit::test]

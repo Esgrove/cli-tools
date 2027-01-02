@@ -42,7 +42,7 @@ const ADD_FILES_HINT: &str = if cfg!(windows) {
 pub struct AppView {
     /// The queue that this process owns, which answers other processes while the window is open.
     pub(crate) session: Session,
-    /// Minimizes and quits.
+    /// Minimizes, quits, and shows files.
     pub(crate) actions: WindowActions,
     /// Files that were chosen in Explorer and have no target yet.
     pub(crate) selection: Vec<PathBuf>,
@@ -64,7 +64,7 @@ pub struct AppView {
     /// What the user was called for already.
     attention: Attention,
     /// Why the latest command was refused.
-    error: Option<SharedString>,
+    pub(crate) error: Option<SharedString>,
     /// When the rows were last read. Updates from before that are out of date.
     updated: Instant,
     /// Keep the view informed about the system.

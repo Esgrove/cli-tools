@@ -6,10 +6,11 @@
 )]
 
 use std::cell::{Cell, RefCell};
+
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_channel::Sender;
@@ -29,6 +30,7 @@ use gpui_kit::{
 use crate::app::AppView;
 use crate::closing::{WindowActions, handle_closing};
 use crate::control_ids::SETTINGS;
+use crate::file_manager::{FileManager, PathAction};
 use crate::session::Session;
 use crate::theme;
 
@@ -54,13 +56,17 @@ pub struct Fixture {
     pub requests: Sender<WindowRequest>,
 }
 
-/// What a test sees instead of a minimized window and an app that ends.
+/// What a test sees instead of a minimized window, an app that ends, and a file manager.
 #[derive(Default)]
 pub struct ClosingLog {
     /// Whether the window was minimized.
     pub was_minimized: Cell<bool>,
     /// Whether the app ended.
     pub has_quit: Cell<bool>,
+    /// The directories that the file manager opened.
+    pub opened: Arc<Mutex<Vec<PathBuf>>>,
+    /// The files that the file manager showed.
+    pub revealed: Arc<Mutex<Vec<PathBuf>>>,
 }
 
 impl Fixture {
@@ -109,6 +115,10 @@ impl Fixture {
         let actions = WindowActions {
             minimize: Box::new(move |_| minimized.was_minimized.set(true)),
             quit: Box::new(move |_| quit.has_quit.set(true)),
+            file_manager: FileManager {
+                open: record(&closing.opened),
+                reveal: record(&closing.revealed),
+            },
         };
         let (requests, window_requests) = async_channel::unbounded();
         let session = Session::for_test(queue.clone(), tree.join(CONFIG_FILE), window_requests);
@@ -244,4 +254,13 @@ pub fn job_status(id: u64, state: JobState) -> JobStatus {
         conflict: None,
         message: None,
     }
+}
+
+/// Note the paths that an action gets instead of starting a program.
+fn record(paths: &Arc<Mutex<Vec<PathBuf>>>) -> PathAction {
+    let paths = Arc::clone(paths);
+    Arc::new(move |path| {
+        paths.lock().unwrap().push(path.to_path_buf());
+        Ok(())
+    })
 }

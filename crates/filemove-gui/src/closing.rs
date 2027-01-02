@@ -16,6 +16,7 @@ use gpui_kit::{App, Context, Div, Entity, KeyBinding, ParentElement as _, Styled
 
 use crate::app::AppView;
 use crate::control_ids::QUIT_NOW;
+use crate::file_manager::FileManager;
 use crate::job_row::count_files;
 use crate::theme::{color, palette};
 
@@ -48,12 +49,14 @@ pub struct OpenSettings;
 #[action(namespace = filemove)]
 pub struct PasteFiles;
 
-/// What closing does outside of the view, which tests replace.
+/// What the window does outside of the view, which tests replace.
 pub struct WindowActions {
     /// Minimize the window.
     pub minimize: Box<dyn Fn(&Window)>,
     /// End the app.
     pub quit: Box<dyn Fn(&App)>,
+    /// Shows files and directories.
+    pub file_manager: FileManager,
 }
 
 impl Default for WindowActions {
@@ -61,6 +64,7 @@ impl Default for WindowActions {
         Self {
             minimize: Box::new(Window::minimize_window),
             quit: Box::new(App::quit),
+            file_manager: FileManager::default(),
         }
     }
 }

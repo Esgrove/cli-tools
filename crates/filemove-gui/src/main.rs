@@ -16,6 +16,7 @@ mod conflict_panel;
 mod control_ids;
 #[cfg(windows)]
 mod explorer_settings;
+mod file_manager;
 mod file_table;
 mod job_controls;
 mod job_list;
