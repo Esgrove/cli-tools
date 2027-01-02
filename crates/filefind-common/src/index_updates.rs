@@ -1544,6 +1544,21 @@ mod test_index_updater {
     }
 
     #[test]
+    fn a_moved_file_already_at_its_destination_leaves_its_old_path() {
+        let index = TestIndex::new();
+        index.index(&["indexed/old.txt", "indexed/new.txt"]);
+        fs::write(index.path("indexed/new.txt"), "7 bytes").unwrap();
+
+        let report = index.updater().apply(&[PathChange::moved_file(
+            index.path("indexed/old.txt"),
+            index.path("indexed/new.txt"),
+        )]);
+
+        assert_eq!(report.errors, Vec::<String>::new());
+        assert_eq!(index.indexed(), vec!["indexed/new.txt"]);
+    }
+
+    #[test]
     fn a_source_directory_created_again_after_a_move_keeps_its_entry() {
         let index = TestIndex::new();
         index.index(&["indexed/from/", "indexed/from/a.txt", "indexed/from/b.txt"]);
@@ -3017,5 +3032,108 @@ mod test_index_updates_mutation_gaps {
                     .is_none()
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod test_update_default_index {
+    use std::fs;
+    use std::process::Command;
+
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::config::{CONFIG_PATH_ENV, DATABASE_PATH_ENV};
+    use crate::types::{FileEntry, IndexedVolume, VolumeType};
+
+    /// Environment variable that names the directory of the files for the child test.
+    const CHILD_ROOT_ENV: &str = "FILEFIND_UPDATE_DEFAULT_INDEX_TEST_ROOT";
+
+    /// Full name of the child test, which updates the index that the environment names.
+    const CHILD_TEST_NAME: &str = "index_updates::test_update_default_index::child_updates_the_environment_index";
+
+    /// Run the child test on an index of "a.txt", "b.txt", and "c.txt" and return its output with the indexed names.
+    ///
+    /// The environment of this process cannot change without unsafe code,
+    /// and the config path is read once per process.
+    fn run_child(config_of_root: impl Fn(&str) -> String) -> (String, Vec<String>) {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path().join("root");
+        fs::create_dir(&root).unwrap();
+        let root_text = root.to_str().unwrap().to_string();
+        let config_path = temp.path().join("filefind.toml");
+        fs::write(&config_path, config_of_root(&root_text)).unwrap();
+        let database_path = temp.path().join("filefind.redb");
+        let database = Database::open(&database_path).unwrap();
+        let volume_id = database
+            .upsert_volume(&IndexedVolume::new("TEST".into(), root_text, VolumeType::Local))
+            .unwrap();
+        for name in ["a.txt", "b.txt", "c.txt"] {
+            let full_path = root.join(name).to_str().unwrap().to_string();
+            database
+                .insert_file(&FileEntry::new(volume_id, name.into(), full_path, false))
+                .unwrap();
+        }
+        drop(database);
+
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                CHILD_TEST_NAME,
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(CHILD_ROOT_ENV, &root)
+            .env(DATABASE_PATH_ENV, &database_path)
+            .env(CONFIG_PATH_ENV, &config_path)
+            .output()
+            .unwrap();
+
+        let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+        assert!(output.status.success(), "{stdout}");
+        assert!(stdout.contains("1 passed"), "the child test did not run: {stdout}");
+        let mut names: Vec<String> = Database::open(&database_path)
+            .unwrap()
+            .search_by_path("", 100)
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.name)
+            .collect();
+        names.sort();
+        (stdout, names)
+    }
+
+    #[test]
+    fn both_updates_change_the_index_of_the_config() {
+        let (stdout, names) = run_child(|root| format!("[daemon]\npaths = ['{root}']\n"));
+
+        assert!(
+            stdout.contains("moved: []") && stdout.contains("swapped: []"),
+            "{stdout}"
+        );
+        assert_eq!(names, ["b2.txt", "c2.txt", "moved.txt"]);
+    }
+
+    #[test]
+    fn a_broken_config_is_a_warning_of_both_updates() {
+        let (stdout, names) = run_child(|_| "[daemon\npaths = 1".into());
+
+        assert_eq!(stdout.matches("filefind.toml").count(), 2, "{stdout}");
+        assert_eq!(names, ["a.txt", "b.txt", "c.txt"]);
+    }
+
+    #[test]
+    #[ignore = "runs only as the child process of the other tests in this module"]
+    fn child_updates_the_environment_index() {
+        let Some(root) = std::env::var_os(CHILD_ROOT_ENV).map(PathBuf::from) else {
+            return;
+        };
+        let moved = |from: &str, to: &str| PathChange::moved_file(root.join(from), root.join(to));
+        println!("moved: {:?}", update_default_index(&[moved("a.txt", "moved.txt")]));
+        println!(
+            "swapped: {:?}",
+            update_default_index_simultaneous_file_moves(&[moved("b.txt", "b2.txt"), moved("c.txt", "c2.txt")])
+        );
     }
 }

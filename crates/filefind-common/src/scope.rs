@@ -1493,6 +1493,15 @@ mod test_scope_mutation_gaps {
     use super::*;
 
     #[test]
+    fn only_a_drive_letter_before_a_root_is_dropped() {
+        assert_eq!(path_from_root(r"c:\data", '\\'), r"\data");
+        assert_eq!(path_from_root("c:data", '\\'), "c:data");
+        assert_eq!(path_from_root(r"ab:\data", '\\'), r"ab:\data");
+        assert_eq!(path_from_root("c:/data", '/'), "c:/data");
+        assert_eq!(path_from_root(r"\data", '\\'), r"\data");
+    }
+
+    #[test]
     fn subtree_entry_inclusion_checks_root_boundary_and_unc_paths() {
         let unix_scope = IndexScope::new(vec!["/media".to_string()], Vec::new(), vec!["*/secret".to_string()]);
         // `subtree_root` itself matches `*/secret`, sitting exactly at `separator_index == root_len`.

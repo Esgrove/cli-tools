@@ -564,6 +564,38 @@ mod test_pending_events {
     }
 
     #[test]
+    fn a_change_of_another_file_leaves_a_rename_chain_together() {
+        let mut pending = PendingEvents::new();
+        let start = Instant::now();
+
+        pending.ingest(event(EventKind::Create(CreateKind::File), &["other.txt"]), &[], start);
+        pending.ingest(rename(RenameMode::Both, &["a.txt", "b.txt"]), &[], start);
+        pending.ingest(rename(RenameMode::Both, &["b.txt", "c.txt"]), &[], start);
+
+        assert_eq!(
+            take_after_debounce(&mut pending, start),
+            describe(&[
+                FileChangeEvent::Created(PathBuf::from("other.txt")),
+                renamed("a.txt", "c.txt"),
+            ])
+        );
+    }
+
+    #[test]
+    fn a_modification_without_a_pending_delete_is_kept_for_a_missing_path() {
+        let mut pending = PendingEvents::new();
+        let start = Instant::now();
+        let modified = EventKind::Modify(ModifyKind::Data(DataChange::Content));
+
+        pending.ingest(event(modified, &["missing.txt"]), &[], start);
+
+        assert_eq!(
+            take_after_debounce(&mut pending, start),
+            describe(&[FileChangeEvent::Modified(PathBuf::from("missing.txt"))])
+        );
+    }
+
+    #[test]
     fn modification_after_a_rename_keeps_the_rename() {
         let mut pending = PendingEvents::new();
         let start = Instant::now();
