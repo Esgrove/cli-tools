@@ -273,7 +273,7 @@ Update `crates/filemove-gui/README.md` in the task that changes keys or adds a w
   Use the helpers of `cli_tools_common::desktop`, called from a background task.
   Go through a seam like `closing::WindowActions`, so tests record the path instead of opening anything.
 
-- [ ] **4.8** `filemove-gui: choose verification and conflicts for a job`
+- [x] **4.8** `filemove-gui: choose verification and conflicts for a job`
 
   `render_options` in `job_controls.rs` shows verification as a checkbox over three modes:
   a job that compares sizes shows as ticked, and ticking it again changes it to the hash.

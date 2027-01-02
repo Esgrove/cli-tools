@@ -13,8 +13,8 @@ use std::time::Duration;
 use cli_tools_common::load_user_config_section_at;
 use cli_tools_filemove::config::{CONFIG_SECTION, CloseButton, FilemoveConfig};
 use cli_tools_filemove::{
-    DriveType, FileOutcome, JobCommand, JobFileState, JobId, JobState, Operation, TransferJob, VerifyMode, WaitReason,
-    WindowRequest,
+    ConflictPolicy, DriveType, FileOutcome, JobCommand, JobFileState, JobId, JobState, Operation, TransferJob,
+    TransferOptions, VerifyMode, WaitReason, WindowRequest,
 };
 #[cfg(windows)]
 use cli_tools_filemove::{config::BypassKey, explorer::ExplorerScope, test_support::TemporaryExplorer};
@@ -27,9 +27,10 @@ use gpui_kit::{
 
 use crate::closing::QUIT_KEYS;
 use crate::control_ids::{
-    ANSWER_OVERWRITE, ANSWER_SKIP, APPLY_TO_ALL, COPY_PROBLEMS, COPY_SELECTION, DRIVE_TYPE, EMPTY_HINT, FILES, HANDLE,
-    JOB_ROW, MAIN_MENU, MAX_JOBS, MENU, MOVE_SELECTION, NEVER_ASK, ONLY_PROBLEMS, PAUSE, QUIT_NOW, REMOVE, REMOVE_FILE,
-    RESUME, RETRY, SETTINGS, STOP, UNATTENDED, VERIFICATION, VERIFY, WHOLE_TEXT, file_cell, limit_control, of_job,
+    ANSWER_OVERWRITE, ANSWER_SKIP, APPLY_TO_ALL, CONFLICT, COPY_PROBLEMS, COPY_SELECTION, DRIVE_TYPE, EMPTY_HINT,
+    FILES, HANDLE, JOB_ROW, MAIN_MENU, MAX_JOBS, MENU, MOVE_SELECTION, NEVER_ASK, ONLY_PROBLEMS, PAUSE, QUIT_NOW,
+    REMOVE, REMOVE_FILE, RESUME, RETRY, SETTINGS, STOP, UNATTENDED, VERIFICATION, VERIFY, WHOLE_TEXT, file_cell,
+    limit_control, of_job,
 };
 #[cfg(windows)]
 use crate::control_ids::{BYPASS_KEY, EXPLORER};
@@ -93,18 +94,35 @@ async fn the_options_of_a_running_job_can_be_changed(cx: &mut TestAppContext) {
     let (fixture, gate) = Fixture::with_gate(cx);
     let id = fixture.copy(&["one.txt"]);
     fixture.wait_for_state(cx, id, JobState::Running).await;
-    fixture.drive(cx, |window, cx| {
-        assert_eq!(window.find(of_job(VERIFY, id)).checked(), Some(true));
-        window.click(of_job(VERIFY, id), cx);
-        window.click(of_job(UNATTENDED, id), cx);
-    });
+    let shown = |cx: &mut TestAppContext, control| {
+        fixture.drive(cx, |window, _| {
+            window.find(of_job(control, id)).label().map(ToString::to_string)
+        })
+    };
+    assert_eq!(shown(cx, VERIFY).as_deref(), Some("Compare the contents"));
+    assert_eq!(shown(cx, CONFLICT).as_deref(), Some("Ask"));
+    fixture.choose(cx, of_job(VERIFY, id), "Compare the size");
+    fixture.choose(cx, of_job(CONFLICT, id), "Keep both");
+    fixture.drive(cx, |window, cx| window.click(of_job(UNATTENDED, id), cx));
     let options = fixture.job(id).options;
-    assert_eq!((options.verify, options.unattended), (VerifyMode::None, true));
-    fixture.drive(cx, |window, cx| {
-        assert_eq!(window.find(of_job(VERIFY, id)).checked(), Some(false));
-        window.click(of_job(VERIFY, id), cx);
-    });
-    assert_eq!(fixture.job(id).options.verify, VerifyMode::Hash);
+    assert_eq!(
+        (options.verify, options.conflict, options.unattended),
+        (VerifyMode::Size, ConflictPolicy::Rename, true)
+    );
+    assert_eq!(shown(cx, VERIFY).as_deref(), Some("Compare the size"));
+    assert_eq!(shown(cx, CONFLICT).as_deref(), Some("Keep both"));
+
+    // The choice follows a change from somewhere else.
+    let changed = TransferOptions {
+        verify: VerifyMode::None,
+        ..options
+    };
+    fixture.queue.command(id, JobCommand::SetOptions(changed)).unwrap();
+    fixture
+        .wait_for(cx, |window, _| {
+            window.find(of_job(VERIFY, id)).label() == Some("Do not verify")
+        })
+        .await;
     gate.open();
     fixture.wait_for_state(cx, id, JobState::Finished).await;
 }

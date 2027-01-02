@@ -17,6 +17,7 @@ See the root `AGENTS.md` for the general workspace rules, and `/update-gpui-kit`
 - `job_row.rs` - What a row of the job list shows, with its formatters and speed history, without any drawing
 - `job_paths.rs` - The paths in the file list, relative to the directories of the job, without any drawing
 - `job_list.rs` - Drawing the rows of the job list
+- `choices.rs` - The menus that choose a value, and the names that the settings and the jobs share
 - `job_controls.rs` - The buttons and the options of a job
 - `file_manager.rs` - Opening the target of a job and showing its files in the file manager
 - `file_table.rs` - The files of one job as a table below its row

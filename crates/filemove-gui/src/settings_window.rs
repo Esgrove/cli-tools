@@ -7,10 +7,9 @@ use std::num::NonZeroUsize;
 use cli_tools_common::{PhysicalDrive, normalize_drive_name};
 use cli_tools_filemove::config::{CloseButton, FilemoveConfig};
 use cli_tools_filemove::drives::{DriveLimits, LimitOverrides};
-use cli_tools_filemove::{ConflictPolicy, DriveType, TypeOrigin, VerifyMode};
+use cli_tools_filemove::{DriveType, TypeOrigin};
 use gpui_kit::component::button::Button;
 use gpui_kit::component::checkbox::Checkbox;
-use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, IconName, Sizable as _};
 use gpui_kit::{
     AnyWindowHandle, App, AppContext as _, Bounds, Context, Div, ElementId, InteractiveElement as _, IntoElement,
@@ -18,6 +17,7 @@ use gpui_kit::{
     TitlebarOptions, Window, WindowBounds, WindowOptions, div, px, size,
 };
 
+use crate::choices::{CONFLICT_POLICIES, UNATTENDED_LABEL, VERIFY_MODES, dropdown};
 use crate::control_ids::{
     CLOSE_BUTTON, DEFAULT_DRIVE_TYPE, DRIVE_TYPE, EXISTING_FILES, MAX_JOBS, NEVER_ASK, STREAMS, VERIFICATION,
     limit_control,
@@ -42,22 +42,6 @@ const STEPPER_NUMBER_WIDTH: Pixels = px(24.0);
 
 /// Largest number that a limit can be raised to.
 const LARGEST_LIMIT: usize = 64;
-
-/// The ways to verify with their names.
-const VERIFY_MODES: [(VerifyMode, &str); 3] = [
-    (VerifyMode::Hash, "Compare the contents"),
-    (VerifyMode::Size, "Compare the size"),
-    (VerifyMode::None, "Do not verify"),
-];
-
-/// The conflict policies with their names.
-const CONFLICT_POLICIES: [(ConflictPolicy, &str); 5] = [
-    (ConflictPolicy::Ask, "Ask"),
-    (ConflictPolicy::Skip, "Skip"),
-    (ConflictPolicy::Rename, "Keep both"),
-    (ConflictPolicy::Older, "Replace if older"),
-    (ConflictPolicy::Overwrite, "Replace"),
-];
 
 /// What the close button can do, with the names.
 const CLOSE_BUTTONS: [(CloseButton, &str); 2] = [
@@ -256,7 +240,7 @@ impl SettingsView {
             ))
             .child(option(
                 NEVER_ASK,
-                "Unattended, which skips a file instead of asking",
+                UNATTENDED_LABEL,
                 config.unattended,
                 cx,
                 |config, is_on| config.unattended = is_on,
@@ -379,42 +363,6 @@ pub fn row(caption: impl Into<SharedString>, control: impl IntoElement, cx: &App
         .child(control)
 }
 
-/// A button that shows the current value and opens a menu with all of them.
-pub fn dropdown<T: Copy + PartialEq + 'static, L: Clone + Into<SharedString>>(
-    control: impl Into<ElementId>,
-    choices: &[(T, L)],
-    current: T,
-    cx: &Context<SettingsView>,
-    choose: impl Fn(&mut SettingsView, T, &mut Context<SettingsView>) + Clone + 'static,
-) -> impl IntoElement {
-    let choices: Vec<(T, SharedString)> = choices
-        .iter()
-        .map(|(value, label)| (*value, label.clone().into()))
-        .collect();
-    let label = choices
-        .iter()
-        .find(|(value, _)| *value == current)
-        .map_or_default(|(_, label)| label.clone());
-    let view = cx.weak_entity();
-    Button::new(control)
-        .label(label)
-        .small()
-        .dropdown_caret(true)
-        .dropdown_menu(move |menu, _, _| {
-            choices.iter().fold(menu, |menu, (value, label)| {
-                let (value, choose, view) = (*value, choose.clone(), view.clone());
-                menu.item(
-                    PopupMenuItem::new(label.clone())
-                        .checked(value == current)
-                        .on_click(move |_, _, cx| {
-                            // The view is gone only when the window closes.
-                            let _ = view.update(cx, |view, cx| choose(view, value, cx));
-                        }),
-                )
-            })
-        })
-}
-
 /// A setting that is on or off.
 fn option(
     control: &'static str,
@@ -441,9 +389,15 @@ fn choice<T: Copy + PartialEq + 'static, L: Clone + Into<SharedString>>(
     cx: &Context<SettingsView>,
     set: impl Fn(&mut FilemoveConfig, T) + Clone + 'static,
 ) -> impl IntoElement {
-    dropdown(control, choices, current, cx, move |view, value, cx| {
-        view.change(|config| set(config, value), cx);
-    })
+    dropdown(
+        Button::new(control).small(),
+        choices,
+        current,
+        cx,
+        move |view, value, cx| {
+            view.change(|config| set(config, value), cx);
+        },
+    )
 }
 
 /// A number with a button on each side that changes it by one.

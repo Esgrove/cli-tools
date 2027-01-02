@@ -2,10 +2,13 @@
 
 use cli_tools_filemove::config::BypassKey;
 use cli_tools_filemove::explorer::ExplorerScope;
+use gpui_kit::component::Sizable as _;
+use gpui_kit::component::button::Button;
 use gpui_kit::{Context, Div, ParentElement as _};
 
+use crate::choices::dropdown;
 use crate::control_ids::{BYPASS_KEY, EXPLORER};
-use crate::settings_window::{SettingsView, dropdown, row, section};
+use crate::settings_window::{SettingsView, row, section};
 
 /// How much of Explorer goes through filemove, with the names.
 const SCOPES: [(ExplorerScope, &str); 3] = [
@@ -31,21 +34,33 @@ impl SettingsView {
         let section = section("Explorer", cx)
             .child(row(
                 "Paste, drag, and drop",
-                dropdown(EXPLORER, &SCOPES, scope, cx, move |view, scope, cx| {
-                    let result = integration.set(scope, view.store.config().bypass_key);
-                    view.show_result(result, cx);
-                }),
+                dropdown(
+                    Button::new(EXPLORER).small(),
+                    &SCOPES,
+                    scope,
+                    cx,
+                    move |view, scope, cx| {
+                        let result = integration.set(scope, view.store.config().bypass_key);
+                        view.show_result(result, cx);
+                    },
+                ),
                 cx,
             ))
             .child(row(
                 "Leave to Explorer while held",
-                dropdown(BYPASS_KEY, &BYPASS_KEYS, bypass_key, cx, move |view, key, cx| {
-                    view.change(|config| config.bypass_key = key, cx);
-                    // The shell extension reads the key from the registry.
-                    if registered.scope() == ExplorerScope::Full {
-                        view.show_result(registered.set(ExplorerScope::Full, key), cx);
-                    }
-                }),
+                dropdown(
+                    Button::new(BYPASS_KEY).small(),
+                    &BYPASS_KEYS,
+                    bypass_key,
+                    cx,
+                    move |view, key, cx| {
+                        view.change(|config| config.bypass_key = key, cx);
+                        // The shell extension reads the key from the registry.
+                        if registered.scope() == ExplorerScope::Full {
+                            view.show_result(registered.set(ExplorerScope::Full, key), cx);
+                        }
+                    },
+                ),
                 cx,
             ));
         Some(section)

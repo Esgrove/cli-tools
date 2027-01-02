@@ -29,8 +29,11 @@ pub const REMOVE: &str = "job-remove";
 /// Submits the failed files of a job again.
 pub const RETRY: &str = "job-retry";
 
-/// Turns the verification of a job on or off.
+/// Chooses how a job is verified.
 pub const VERIFY: &str = "job-verify";
+
+/// Chooses what a job does with existing files.
+pub const CONFLICT: &str = "job-conflict";
 
 /// Chooses whether a job may ask.
 pub const UNATTENDED: &str = "job-unattended";
