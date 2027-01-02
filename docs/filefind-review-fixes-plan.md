@@ -218,7 +218,7 @@ Task 2.3 removes the known record of this kind. This task confirms that no other
 
 #### 2.6 The retry itself (P1, traced)
 
-- [ ] **2.6** `filefind-daemon: scan once for a failure and back off after that`
+- [x] **2.6** `filefind-daemon: scan once for a failure and back off after that`
 
   Tests, on the type extracted in 2.1:
 

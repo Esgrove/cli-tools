@@ -54,6 +54,12 @@ and the root `AGENTS.md` for the general workspace rules.
   which replaces them with the volume of the drive.
 - Only a drive with a volume in the index gets a monitor, at startup or after the scan that indexed it.
   Until then the watcher has its configured paths, such as a mistyped directory on a present drive.
+- A drive whose journal cannot be read or applied gets one incremental recovery scan at once.
+  When it fails again before a successful poll, the next scan waits for the retry interval,
+  and twice as long after each further failure, up to `scan_interval_seconds`.
+  No recovery scan starts while the daemon is paused.
+- The monitor continues after that scan where the journal ended before it,
+  since a scan of only some roots of the drive leaves the stored bookmark as it was.
 - A drive whose journal fails while its volume is not mounted loses its monitor and gets no recovery scan.
   The daemon checks at the retry interval whether the drive is back,
   and starts the monitor again from the stored bookmark.
@@ -90,6 +96,7 @@ and the root `AGENTS.md` for the general workspace rules.
   When the journal no longer holds every change since the previous scan,
   because the cursor is below its first USN or the journal was recreated,
   the new scan replaces every entry of that volume instead.
+  The recovery scans of the running daemon are incremental as well.
   Non-NTFS volumes run the volume pruner after the scan.
 - **Clean mode**, from `--force` or `force_clean_scan`,
   deletes all existing entries of a volume before inserting new ones.

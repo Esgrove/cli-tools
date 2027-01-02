@@ -1,8 +1,10 @@
 //! Choosing when the running daemon scans, and why.
 //!
-//! [`ScanSchedule`] holds the intervals and the times of the last scan and the last check for returned drives.
+//! [`ScanSchedule`] holds the intervals, the times of the last scan and the last check for returned drives,
+//! and the failures of each drive, which wait longer each time they repeat.
 //! It reads no clock, so every method takes the current time as an argument.
 
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 /// Shortest and longest wait in seconds before a failed or unavailable root is tried again.
@@ -17,6 +19,8 @@ pub struct ScanSchedule {
     last_scan: Instant,
     /// When the daemon last checked whether a drive is back.
     last_drive_check: Instant,
+    /// Failures of each drive since its journal was last followed without one.
+    drive_failures: HashMap<char, DriveFailures>,
 }
 
 /// What the daemon knows about its roots in one pass of its loop.
@@ -26,7 +30,7 @@ pub struct ScanSchedule {
 )]
 #[derive(Debug, Default, Clone, Copy)]
 pub struct ScanConditions {
-    /// Changes of this pass could not be read or applied.
+    /// Changes of this pass could not be applied, or a failed drive has waited long enough.
     pub live_failure: bool,
     /// An earlier failure still waits for a scan.
     pub needs_recovery: bool,
@@ -38,6 +42,15 @@ pub struct ScanConditions {
     pub has_watcher: bool,
     /// The file watcher may have missed changes.
     pub watcher_requests_scan: bool,
+}
+
+/// The failures of one drive in a row.
+#[derive(Debug, Clone, Copy)]
+struct DriveFailures {
+    /// Number of failures.
+    count: u32,
+    /// When a scan may recover the drive.
+    retry_at: Instant,
 }
 
 /// Why a scan starts.
@@ -55,11 +68,12 @@ pub enum ScanReason {
 
 impl ScanSchedule {
     /// Create a schedule with the `scan_interval_seconds` of the config, as if a scan had just ended.
-    pub const fn new(scan_interval_seconds: u64, now: Instant) -> Self {
+    pub fn new(scan_interval_seconds: u64, now: Instant) -> Self {
         Self {
             scan_interval: Duration::from_secs(scan_interval_seconds),
             last_scan: now,
             last_drive_check: now,
+            drive_failures: HashMap::new(),
         }
     }
 
@@ -67,7 +81,7 @@ impl ScanSchedule {
     pub fn next_scan(&self, conditions: ScanConditions, now: Instant) -> Option<ScanReason> {
         let elapsed = now.saturating_duration_since(self.last_scan);
         let can_retry = elapsed >= self.retry_interval();
-        if conditions.live_failure || conditions.needs_recovery && can_retry {
+        if !conditions.is_paused && (conditions.live_failure || conditions.needs_recovery && can_retry) {
             return Some(ScanReason::Recovery);
         }
         if conditions.has_unavailable_roots && can_retry {
@@ -94,6 +108,44 @@ impl ScanSchedule {
             self.last_drive_check = now;
         }
         is_due
+    }
+
+    /// Record that the journal of `drive` could not be read or applied, or that its monitor did not start.
+    ///
+    /// The first failure is scanned at once.
+    /// The next one waits for the retry interval, and each further one twice as long, up to the scan interval.
+    pub fn record_drive_failure(&mut self, drive: char, now: Instant) {
+        let retry_interval = self.retry_interval();
+        let longest = self.scan_interval.max(retry_interval);
+        let count = self
+            .drive_failures
+            .get(&drive)
+            .map_or(1, |failures| failures.count.saturating_add(1));
+        let wait = match count {
+            1 => Duration::ZERO,
+            _ => retry_interval
+                .saturating_mul(2_u32.saturating_pow(count - 2))
+                .min(longest),
+        };
+        self.drive_failures.insert(
+            drive,
+            DriveFailures {
+                count,
+                retry_at: now + wait,
+            },
+        );
+    }
+
+    /// Record that the journal of `drive` was followed without a failure, or that the drive is gone.
+    pub fn record_drive_success(&mut self, drive: char) {
+        self.drive_failures.remove(&drive);
+    }
+
+    /// Whether a scan may recover the failed `drive` at `now`.
+    pub fn is_drive_due(&self, drive: char, now: Instant) -> bool {
+        self.drive_failures
+            .get(&drive)
+            .is_none_or(|failures| now >= failures.retry_at)
     }
 
     /// Wait before a failed or unavailable root is tried again.
@@ -129,6 +181,50 @@ mod test_scan_schedule {
         assert_eq!(schedule.next_scan(pending, start + seconds(59)), None);
         assert_eq!(
             schedule.next_scan(pending, start + seconds(60)),
+            Some(ScanReason::Recovery)
+        );
+    }
+
+    #[test]
+    fn repeated_drive_failures_wait_twice_as_long_up_to_the_scan_interval() {
+        let start = Instant::now();
+        let mut schedule = ScanSchedule::new(200, start);
+        let mut now = start;
+
+        for wait in [0, 60, 120, 200, 200] {
+            schedule.record_drive_failure('D', now);
+            if wait > 0 {
+                assert!(!schedule.is_drive_due('D', now + seconds(wait - 1)), "{wait}");
+            }
+            now += seconds(wait);
+            assert!(schedule.is_drive_due('D', now), "{wait}");
+        }
+
+        schedule.record_drive_failure('E', now);
+        assert!(schedule.is_drive_due('E', now), "drives wait independently");
+
+        schedule.record_drive_success('D');
+        schedule.record_drive_failure('D', now);
+        assert!(schedule.is_drive_due('D', now), "a successful poll resets the wait");
+    }
+
+    #[test]
+    fn recovery_waits_while_paused_and_starts_on_resume() {
+        let start = Instant::now();
+        let schedule = ScanSchedule::new(10, start);
+        let failed = ScanConditions {
+            live_failure: true,
+            needs_recovery: true,
+            ..ScanConditions::default()
+        };
+        let paused = ScanConditions {
+            is_paused: true,
+            ..failed
+        };
+
+        assert_eq!(schedule.next_scan(paused, start + seconds(100)), None);
+        assert_eq!(
+            schedule.next_scan(failed, start + seconds(100)),
             Some(ScanReason::Recovery)
         );
     }
