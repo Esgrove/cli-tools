@@ -7,7 +7,8 @@ use std::borrow::Cow;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
-use cli_tools_common::system_time_to_unix_seconds;
+use cli_tools_common::{system_time_to_unix_seconds, unix_now_seconds};
+use cli_tools_db::locks::is_process_alive;
 use cli_tools_db::store;
 use cli_tools_db::{PostcardValue, StoredValue};
 use redb::{
@@ -36,8 +37,15 @@ pub(super) const META_NEXT_BATCH_ID: &str = "next_batch_id";
 /// Meta key storing the monotonic durable revision counter incremented on query-visible writes.
 pub(super) const META_INDEX_REVISION: &str = "index_revision";
 
-/// Meta key storing whether secondary file indexes are currently dropped (`1`) or active (`0`).
+/// Meta key storing the Unix time when the secondary file indexes were dropped, or `0` while they are active.
 pub(super) const META_SECONDARY_INDEXES_DROPPED: &str = "secondary_indexes_dropped";
+
+/// Meta key storing the id of the process whose scan dropped the secondary file indexes.
+pub(super) const META_SECONDARY_INDEXES_OWNER: &str = "secondary_indexes_owner";
+
+/// Seconds after which dropped indexes are rebuilt even when a process with the id of the scan runs,
+/// since the operating system reuses the ids of processes that are gone.
+const SECONDARY_INDEXES_OWNER_SECONDS: i64 = 3600;
 
 /// Name reported for the secondary MFT lookup table when dropped.
 pub(super) const SECONDARY_MFT_INDEX_NAME: &str = "filefind_files_by_mft";
@@ -322,8 +330,9 @@ pub(super) fn initialize_schema(database: &RedbDatabase) -> Result<()> {
         },
     )?;
 
-    // A clean scan that stopped while its secondary index was dropped leaves it missing, so every open restores it.
-    if !missing_secondary_file_indexes(database)?.is_empty() {
+    // A clean scan that stopped while its secondary indexes were dropped leaves them missing, so an open restores them.
+    // While that scan runs it rebuilds them itself, and a rebuild here would hold up both.
+    if !missing_secondary_file_indexes(database)?.is_empty() && !is_index_owner_alive(database)? {
         create_secondary_file_indexes(database)?;
     }
 
@@ -382,6 +391,7 @@ pub(super) fn create_secondary_file_indexes(database: &RedbDatabase) -> Result<(
                 .open_table(META_TABLE)
                 .context("Failed to open metadata table")?;
             meta_table.insert(META_SECONDARY_INDEXES_DROPPED, 0)?;
+            let _ = meta_table.remove(META_SECONDARY_INDEXES_OWNER)?;
         }
     }
     write_transaction
@@ -404,7 +414,8 @@ pub(super) fn drop_secondary_file_indexes(database: &RedbDatabase) -> Result<()>
         let mut meta_table = write_transaction
             .open_table(META_TABLE)
             .context("Failed to open metadata table")?;
-        meta_table.insert(META_SECONDARY_INDEXES_DROPPED, 1)?;
+        meta_table.insert(META_SECONDARY_INDEXES_DROPPED, unix_now_seconds())?;
+        meta_table.insert(META_SECONDARY_INDEXES_OWNER, i64::from(std::process::id()))?;
     }
     write_transaction
         .commit()
@@ -541,6 +552,26 @@ pub fn unix_to_system_time(timestamp: i64) -> Option<SystemTime> {
         .map(|seconds| UNIX_EPOCH + Duration::from_secs(seconds))
 }
 
+/// Whether the process that recently dropped the secondary file indexes still runs, so its scan rebuilds them.
+fn is_index_owner_alive(database: &RedbDatabase) -> Result<bool> {
+    let read_transaction = database
+        .begin_read()
+        .context("Failed to begin reading the owner of the dropped indexes")?;
+    let meta_table = read_transaction
+        .open_table(META_TABLE)
+        .context("Failed to open metadata table")?;
+    let dropped_at = meta_table
+        .get(META_SECONDARY_INDEXES_DROPPED)?
+        .map_or(0, |guard| guard.value());
+    if unix_now_seconds().saturating_sub(dropped_at) > SECONDARY_INDEXES_OWNER_SECONDS {
+        return Ok(false);
+    }
+    let owner = meta_table.get(META_SECONDARY_INDEXES_OWNER)?.map(|guard| guard.value());
+    Ok(owner
+        .and_then(|owner| u32::try_from(owner).ok())
+        .is_some_and(is_process_alive))
+}
+
 /// Create all version 1 `redb` tables and initialize metadata counters.
 fn create_version_1(write_transaction: &WriteTransaction) -> Result<()> {
     {
@@ -578,6 +609,34 @@ mod test_secondary_file_indexes {
     use tempfile::TempDir;
 
     use crate::{Database, FileEntry, IndexedVolume, VolumeType};
+
+    /// A process id that no process has.
+    const MISSING_PROCESS: i64 = u32::MAX as i64;
+
+    /// Store `value` under `key` in the metadata of `database`.
+    fn set_meta(database: &Database, key: &str, value: i64) {
+        let transaction = database.inner().begin_write().unwrap();
+        transaction
+            .open_table(super::META_TABLE)
+            .unwrap()
+            .insert(key, value)
+            .unwrap();
+        transaction.commit().unwrap();
+    }
+
+    #[test]
+    fn a_reused_process_id_does_not_keep_the_indexes_dropped() {
+        let directory = TempDir::new().unwrap();
+        let path = directory.path().join("filefind.redb");
+        let database = Database::open(&path).unwrap();
+        database.drop_secondary_file_indexes().unwrap();
+        // The stored id is the one of this process, as when another program got the id of the scan.
+        set_meta(&database, super::META_SECONDARY_INDEXES_DROPPED, 1);
+        drop(database);
+
+        let reopened = Database::open(&path).unwrap();
+        assert_eq!(reopened.missing_secondary_file_indexes().unwrap(), Vec::<&str>::new());
+    }
 
     #[test]
     fn new_database_has_every_secondary_file_index() {
@@ -622,6 +681,14 @@ mod test_secondary_file_indexes {
             file.mft_reference = Some(99);
             database.insert_file(&file).unwrap();
             database.drop_secondary_file_indexes().unwrap();
+
+            // The scan that dropped them runs in this process, so another open leaves them alone.
+            let during_scan = Database::open(&path).unwrap();
+            assert_eq!(during_scan.missing_secondary_file_indexes().unwrap().len(), 2);
+            let found = during_scan.get_file_by_path_ignoring_case("/DATA/A.txt").unwrap();
+            assert_eq!(found.unwrap().full_path, "/data/a.txt");
+
+            set_meta(&database, super::META_SECONDARY_INDEXES_OWNER, MISSING_PROCESS);
         }
 
         let reopened = Database::open(&path).unwrap();

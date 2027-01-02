@@ -99,7 +99,9 @@ The other filefind crates have their own `AGENTS.md`:
 - A clean scan drops both secondary indexes with `drop_secondary_file_indexes()` while it rewrites the volumes,
   and recreates them once with `create_secondary_file_indexes()`.
   Case-insensitive lookups scan `files` while the indexes are dropped.
-  Every database open rebuilds missing secondary indexes, so an interrupted scan never leaves them dropped,
+  The id of the scanning process is stored with them.
+  A database open rebuilds missing secondary indexes once that process is gone or an hour has passed,
+  so an interrupted scan never leaves them dropped and a running one is not disturbed,
   and a database without the folded path table gets it on the next open.
 
 ## In-memory index

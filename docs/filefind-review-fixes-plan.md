@@ -599,7 +599,7 @@ A removal of a path that exists again is already left out.
   Fix: read the queue with a decode that returns an error, and delete a batch that fails with a warning in the report.
   Keep the change inside `filefind-common` when the `db` codec allows it.
 
-- [ ] **6.6** `filefind-common: leave the dropped indexes alone while their scan runs` (P3, traced, two reviewers)
+- [x] **6.6** `filefind-common: leave the dropped indexes alone while their scan runs` (P3, traced, two reviewers)
 
   `initialize_schema` (`database/schema.rs`, lines 252 to 276) rebuilds the secondary indexes on every open
   that finds them dropped.
