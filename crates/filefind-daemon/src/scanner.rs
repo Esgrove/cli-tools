@@ -84,8 +84,8 @@ struct CategorizedPaths {
 
 /// Per-drive coverage metadata derived from categorized configured roots before spawning scan tasks.
 struct DriveCoverageContext {
-    /// Drives that have at least one inaccessible configured root.
-    inaccessible_drives: HashSet<char>,
+    /// Drives that have at least one configured root that this scan does not read.
+    uncovered_drives: HashSet<char>,
     /// Drives being scanned as whole drive roots.
     full_drive_roots: HashSet<char>,
     /// Accessible local subdirectories grouped by drive letter.
@@ -146,11 +146,14 @@ impl CategorizedPaths {
 
 impl DriveCoverageContext {
     /// Build drive coverage metadata from categorized roots before spawning scan tasks.
-    fn from_categorized(categorized: &CategorizedPaths) -> Self {
+    ///
+    /// `other_roots` are the configured roots that were not chosen for the scan.
+    fn from_categorized(categorized: &CategorizedPaths, other_roots: &[String]) -> Self {
         Self {
-            inaccessible_drives: categorized
+            uncovered_drives: categorized
                 .inaccessible_paths
                 .iter()
+                .chain(other_roots)
                 .filter_map(|path| extract_drive_letter(Path::new(path)))
                 .collect(),
             full_drive_roots: categorized.ntfs_drive_roots.iter().copied().collect(),
@@ -172,7 +175,7 @@ impl DriveCoverageContext {
         if self.full_drive_roots.contains(&drive_letter) {
             return ScanCoverage::VolumeComplete;
         }
-        if (partial || self.inaccessible_drives.contains(&drive_letter))
+        if (partial || self.uncovered_drives.contains(&drive_letter))
             && let Some(paths) = self.covered_local_paths_by_drive.get(&drive_letter)
         {
             return ScanCoverage::Subtrees(paths.clone());
@@ -232,7 +235,20 @@ pub async fn run_configured_scan(config: &Config) -> Result<ConfiguredScanOutcom
     }
     let mut database = Database::open(&database_path)?;
     debug!("Database: {}", database_path.display());
-    scan_configured_paths_outcome(&mut database, config).await
+    scan_configured_paths_outcome(&mut database, config, None).await
+}
+
+/// Run a scan of only `roots`, each of them spelled as in the configured paths,
+/// so a root that came back is indexed without reading the others again.
+///
+/// A volume that also holds other configured roots keeps their entries, its USN bookmark, and its last scan time.
+///
+/// # Errors
+/// Returns an error if a root is not configured, the database cannot be opened, or no root is accessible.
+#[expect(dead_code, reason = "the daemon scans the roots that came back in the next step")]
+pub async fn run_scan_of_roots(config: &Config, roots: &[String]) -> Result<ConfiguredScanOutcome> {
+    let mut database = Database::open(&config.database_path())?;
+    scan_configured_paths_outcome(&mut database, config, Some(roots)).await
 }
 
 /// Scan a single path, automatically detecting the appropriate scanning strategy.
@@ -371,7 +387,7 @@ pub fn validate_configured_roots(config: &Config) -> Result<()> {
 /// # Errors
 /// Returns an error if any configured path is inaccessible or fails to scan.
 pub async fn scan_configured_paths(database: &mut Database, config: &Config) -> Result<()> {
-    let outcome = scan_configured_paths_outcome(database, config).await?;
+    let outcome = scan_configured_paths_outcome(database, config, None).await?;
     let failed_paths = outcome.inaccessible_paths.len() + outcome.failed_tasks;
     if failed_paths > 0 {
         anyhow::bail!("{failed_paths} scan path(s) failed; other paths were indexed");
@@ -440,20 +456,18 @@ pub fn deleted_references(changes: &[UsnChange]) -> Vec<u64> {
 }
 
 /// Scan all configured paths or auto-detected NTFS volumes and report unavailable roots separately from task failures.
-async fn scan_configured_paths_outcome(database: &mut Database, config: &Config) -> Result<ConfiguredScanOutcome> {
-    validate_configured_roots(config)?;
+///
+/// With `chosen_roots` only those of the configured paths are scanned.
+async fn scan_configured_paths_outcome(
+    database: &mut Database,
+    config: &Config,
+    chosen_roots: Option<&[String]>,
+) -> Result<ConfiguredScanOutcome> {
+    let (categorized, coverage_context) = select_roots(config, chosen_roots)?;
     let clean_scan = should_clean_scan(database, config)?;
     let total_start = Instant::now();
 
-    let Some(categorized) = collect_paths_to_scan(config) else {
-        anyhow::bail!(
-            "No accessible index paths found. Check [daemon].paths in {}",
-            Config::expected_config_path().display()
-        );
-    };
-
     let inaccessible_paths = categorized.inaccessible_paths.clone();
-    let coverage_context = DriveCoverageContext::from_categorized(&categorized);
 
     let total_tasks = categorized.task_count();
     if total_tasks == 1 {
@@ -472,7 +486,8 @@ async fn scan_configured_paths_outcome(database: &mut Database, config: &Config)
     // This allows the pruner to skip entries that are inserted during this scan.
     let max_id_before_scan = max_file_id_before_scan(database);
 
-    let rebuild_indexes = clean_scan && drop_indexes_for_clean_scan(database);
+    // The indexes cover every volume, so dropping them pays off only when all of them are written again.
+    let rebuild_indexes = clean_scan && chosen_roots.is_none() && drop_indexes_for_clean_scan(database);
 
     // Process results as they complete using FuturesUnordered
     let mut futures: FuturesUnordered<_> = tasks.into_iter().collect();
@@ -485,8 +500,11 @@ async fn scan_configured_paths_outcome(database: &mut Database, config: &Config)
                 let partial = scan_results
                     .iter()
                     .any(|result| matches!(result, ScanResult::Failed { .. }));
-                for scan_result in scan_results {
+                for mut scan_result in scan_results {
                     let coverage = coverage_context.coverage_for(&scan_result, partial);
+                    if chosen_roots.is_some() && matches!(coverage, ScanCoverage::Subtrees(_)) {
+                        keep_last_scan_time(database, &mut scan_result);
+                    }
                     let non_ntfs_serial = match &scan_result {
                         ScanResult::Success {
                             volume_info,
@@ -875,6 +893,51 @@ fn collect_paths_to_scan(config: &Config) -> Option<CategorizedPaths> {
     }
 
     Some(categorized)
+}
+
+/// Categorize the roots to scan, all configured ones or only `chosen_roots`, with what they cover of each drive.
+fn select_roots(config: &Config, chosen_roots: Option<&[String]>) -> Result<(CategorizedPaths, DriveCoverageContext)> {
+    let (categorized, other_roots) = if let Some(roots) = chosen_roots {
+        let other_roots = roots_outside(config, roots)?;
+        let categorized = categorize_paths(roots.to_vec());
+        ((categorized.task_count() > 0).then_some(categorized), other_roots)
+    } else {
+        validate_configured_roots(config)?;
+        (collect_paths_to_scan(config), Vec::new())
+    };
+    let Some(categorized) = categorized else {
+        anyhow::bail!(
+            "No accessible index paths found. Check [daemon].paths in {}",
+            Config::expected_config_path().display()
+        );
+    };
+    let coverage_context = DriveCoverageContext::from_categorized(&categorized, &other_roots);
+    Ok((categorized, coverage_context))
+}
+
+/// The configured roots that are not among `chosen_roots`.
+fn roots_outside(config: &Config, chosen_roots: &[String]) -> Result<Vec<String>> {
+    let configured = if config.daemon.paths.is_empty() {
+        detect_ntfs_volumes().iter().map(|drive| format!("{drive}:")).collect()
+    } else {
+        config.daemon.paths.clone()
+    };
+    if let Some(unknown) = chosen_roots.iter().find(|root| !configured.contains(root)) {
+        anyhow::bail!("{unknown} is not a configured path");
+    }
+    Ok(configured
+        .into_iter()
+        .filter(|root| !chosen_roots.contains(root))
+        .collect())
+}
+
+/// Keep the stored scan time of the volume of `result`, since the scan reads only a part of its roots.
+fn keep_last_scan_time(database: &Database, result: &mut ScanResult) {
+    if let ScanResult::Success { volume_info, .. } = result
+        && let Ok(Some(stored)) = database.get_volume_by_serial(&volume_info.serial_number)
+    {
+        volume_info.last_scan_time = stored.last_scan_time;
+    }
 }
 
 /// Check if a path looks like a drive letter path (e.g., "X:", "X:\", "X:\Data").
@@ -3808,7 +3871,7 @@ mod test_incremental_ntfs_reconciliation {
     fn configured_scan_coverage_marks_drive_with_inaccessible_sibling_as_subtree_only() {
         let result = scan_result(&[("G:\\Photos\\a.jpg", 1, false)]);
         let partial_context = DriveCoverageContext {
-            inaccessible_drives: HashSet::from(['G']),
+            uncovered_drives: HashSet::from(['G']),
             full_drive_roots: HashSet::new(),
             covered_local_paths_by_drive: HashMap::from([('G', vec!["G:\\Photos".to_string()])]),
         };
@@ -3818,7 +3881,7 @@ mod test_incremental_ntfs_reconciliation {
         );
 
         let complete_context = DriveCoverageContext {
-            inaccessible_drives: HashSet::new(),
+            uncovered_drives: HashSet::new(),
             full_drive_roots: HashSet::new(),
             covered_local_paths_by_drive: HashMap::from([('G', vec!["G:\\Photos".to_string()])]),
         };
@@ -3839,7 +3902,7 @@ mod test_incremental_ntfs_reconciliation {
             current_usn: None,
         };
         let partial_context = DriveCoverageContext {
-            inaccessible_drives: HashSet::from(['G']),
+            uncovered_drives: HashSet::from(['G']),
             full_drive_roots: HashSet::new(),
             covered_local_paths_by_drive: HashMap::from([('G', vec!["G:\\Photos".to_string()])]),
         };
@@ -3865,7 +3928,7 @@ mod test_incremental_ntfs_reconciliation {
 
         // Full-drive root control still gets VolumeComplete even without a USN cursor.
         let full_drive_context = DriveCoverageContext {
-            inaccessible_drives: HashSet::from(['G']),
+            uncovered_drives: HashSet::from(['G']),
             full_drive_roots: HashSet::from(['G']),
             covered_local_paths_by_drive: HashMap::from([('G', vec!["G:\\Photos".to_string()])]),
         };
@@ -4029,7 +4092,9 @@ mod test_clean_scan_indexes {
         config.daemon.force_clean_scan = true;
         let mut database = Database::open_in_memory().unwrap();
 
-        let outcome = scan_configured_paths_outcome(&mut database, &config).await.unwrap();
+        let outcome = scan_configured_paths_outcome(&mut database, &config, None)
+            .await
+            .unwrap();
 
         assert!(!outcome.has_failures(), "{outcome:?}");
         assert_eq!(database.missing_secondary_file_indexes().unwrap(), Vec::<&str>::new());
@@ -4037,5 +4102,113 @@ mod test_clean_scan_indexes {
         assert!(indexed.is_some(), "report.txt should be indexed");
         let found = database.search_by_name("holiday", 10).unwrap();
         assert_eq!(found.len(), 1, "{found:?}");
+    }
+}
+
+#[cfg(test)]
+mod test_chosen_roots {
+    use std::time::{Duration, SystemTime};
+
+    use super::*;
+
+    const SERIAL: &str = "NTFS-VOL";
+
+    fn categorized(paths: &[&str]) -> CategorizedPaths {
+        let mut local_paths_by_drive: HashMap<char, Vec<String>> = HashMap::new();
+        for path in paths {
+            let drive = extract_drive_letter(Path::new(path)).unwrap();
+            local_paths_by_drive.entry(drive).or_default().push((*path).into());
+        }
+        CategorizedPaths {
+            ntfs_drive_roots: Vec::new(),
+            local_paths_by_drive,
+            mapped_network_drives: Vec::new(),
+            unc_paths: Vec::new(),
+            plain_directories: Vec::new(),
+            inaccessible_paths: Vec::new(),
+        }
+    }
+
+    /// An index of "G:" with one file below each of two roots, a bookmark, and a scan time.
+    fn seeded_index(scan_time: SystemTime) -> Database {
+        let database = Database::open_in_memory().unwrap();
+        let mut volume = IndexedVolume::new(SERIAL.into(), "G:".into(), VolumeType::Ntfs);
+        volume.last_scan_time = Some(scan_time);
+        let volume_id = database.upsert_volume(&volume).unwrap();
+        for path in ["G:\\Data\\gone.txt", "G:\\Other\\gone.txt"] {
+            let entry = FileEntry::new(volume_id, "gone.txt".into(), path.into(), false);
+            database.insert_file(&entry).unwrap();
+        }
+        // Writing the bookmark also sets the scan time, so the volume is stored again after it.
+        database.update_volume_usn(volume_id, 100).unwrap();
+        database.upsert_volume(&volume).unwrap();
+        database
+    }
+
+    fn scan_of_data() -> ScanResult {
+        ScanResult::Success {
+            label: "G:".into(),
+            volume_info: IndexedVolume {
+                last_scan_time: Some(SystemTime::now()),
+                ..IndexedVolume::new(SERIAL.into(), "G:".into(), VolumeType::Ntfs)
+            },
+            entries: vec![FileEntry::new(0, "new.txt".into(), "G:\\Data\\new.txt".into(), false)],
+            elapsed: Duration::ZERO,
+            current_usn: Some(900),
+        }
+    }
+
+    fn indexed_paths(database: &Database) -> Vec<String> {
+        let mut paths: Vec<String> = database
+            .get_all_files()
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.full_path)
+            .collect();
+        paths.sort();
+        paths
+    }
+
+    #[test]
+    fn scan_of_one_root_leaves_the_other_root_and_the_volume_alone() {
+        let scan_time = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000);
+        let mut database = seeded_index(scan_time);
+        let context = DriveCoverageContext::from_categorized(&categorized(&["G:\\Data"]), &["G:\\Other".into()]);
+        let mut result = scan_of_data();
+        let coverage = context.coverage_for(&result, false);
+
+        keep_last_scan_time(&database, &mut result);
+        process_scan_result_with_coverage(&mut database, result, false, &coverage, |_, _, _| {
+            panic!("a scan of a part of the volume must not evict by the journal")
+        })
+        .unwrap();
+
+        assert_eq!(indexed_paths(&database), ["G:\\Data\\new.txt", "G:\\Other\\gone.txt"]);
+        let volume = database.get_volume_by_serial(SERIAL).unwrap().unwrap();
+        assert_eq!(volume.last_usn, Some(100));
+        assert_eq!(volume.last_scan_time, Some(scan_time));
+    }
+
+    #[test]
+    fn scan_of_the_only_root_of_a_volume_covers_it() {
+        let context = DriveCoverageContext::from_categorized(&categorized(&["G:\\Data"]), &["H:\\Other".into()]);
+
+        assert_eq!(
+            context.coverage_for(&scan_of_data(), false),
+            ScanCoverage::VolumeComplete
+        );
+    }
+
+    #[test]
+    fn chosen_roots_must_be_configured() {
+        let mut config = Config::default();
+        config.daemon.paths = vec!["G:\\Data".into(), "G:\\Other".into(), "//server/share".into()];
+
+        assert_eq!(
+            roots_outside(&config, &["G:\\Other".into()]).unwrap(),
+            ["G:\\Data", "//server/share"]
+        );
+        let error = roots_outside(&config, &["G:\\Data\\Sub".into()]).unwrap_err();
+        assert_eq!(error.to_string(), "G:\\Data\\Sub is not a configured path");
     }
 }
