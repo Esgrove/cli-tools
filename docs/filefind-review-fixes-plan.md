@@ -446,7 +446,7 @@ The web filter in `memory_index/web_search.rs` (lines 377 to 392) drops an entry
 whenever a date filter is set, so the filter finds nothing on a drive that is scanned through the MFT.
 Every rescan also replaces the times that a live change stored.
 
-- [ ] **5.1** `filefind-daemon: store the file times of an MFT scan`
+- [x] **5.1** `filefind-daemon: store the file times of an MFT scan`
 
   Two commits. The first one changes the shared reader,
   with the summary `filefind-common: read the file times with the sizes`.

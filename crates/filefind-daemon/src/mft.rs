@@ -13,7 +13,7 @@
 
 use std::collections::HashMap;
 #[cfg(windows)]
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 #[cfg(windows)]
 use anyhow::Context;
@@ -25,7 +25,7 @@ use filefind_common::walk::{DEFAULT_METADATA_THREADS, FileMetadata, fill_file_me
 use tracing::debug;
 
 #[cfg(windows)]
-use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE};
 #[cfg(windows)]
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
@@ -44,6 +44,10 @@ use filefind_common::types::VolumeType;
 #[cfg(test)]
 use crate::usn_buffer::FILE_ATTRIBUTE_DIRECTORY;
 use crate::usn_buffer::{self, UsnRecord};
+
+/// Time from the start of Windows file times, the year 1601, to the Unix epoch.
+#[cfg(windows)]
+const FILE_TIME_TO_UNIX_EPOCH: Duration = Duration::from_hours(3_234_576);
 
 /// Win32 error code `FSCTL_ENUM_USN_DATA` returns after the last MFT entry.
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -239,8 +243,8 @@ impl MftScanner {
         let mft_entries = self.enumerate_mft_entries()?;
         debug!("Read {} MFT entries", mft_entries.len());
 
-        // Resolve full paths, dropping ignored and filtered out entries before reading file sizes
-        let file_entries = self.resolve_entries(&mft_entries, path_filters, Self::get_file_size)?;
+        // Resolve full paths, dropping ignored and filtered out entries before reading sizes and times
+        let file_entries = self.resolve_entries(&mft_entries, path_filters, Self::read_file_metadata)?;
         debug!("Resolved {} file entries with paths", file_entries.len());
 
         if path_filters.is_empty() {
@@ -344,14 +348,14 @@ impl MftScanner {
     /// Entries under an ignored path such as the recycle bin are dropped,
     /// and so are entries outside `path_filters` when it is not empty.
     /// Filters are normalized to lowercase backslash prefixes matched on a path component boundary.
-    /// `file_size` is only called for the files that are kept,
-    /// from several threads at once once every path is resolved, since the size reads dominate a scan.
+    /// `read_metadata` is only called for the files that are kept,
+    /// from several threads at once once every path is resolved, since those reads dominate a scan.
     #[cfg_attr(not(windows), allow(dead_code))]
     fn resolve_entries(
         &self,
         mft_entries: &[MftEntry],
         path_filters: &[String],
-        file_size: impl Fn(&str) -> u64 + Sync,
+        read_metadata: impl Fn(&str) -> FileMetadata + Sync,
     ) -> Result<Vec<FileEntry>> {
         let normalized_filters = normalize_path_filters(path_filters);
         // Build a map of file reference -> entry for path resolution
@@ -411,11 +415,8 @@ impl MftScanner {
             file_entries.push(file_entry);
         }
 
-        // Get the actual file size of the kept non-directories
-        fill_file_metadata(&mut file_entries, DEFAULT_METADATA_THREADS, |path| FileMetadata {
-            size: file_size(path),
-            ..FileMetadata::default()
-        })?;
+        // The enumeration returns neither sizes nor times, so they are read for the kept files
+        fill_file_metadata(&mut file_entries, DEFAULT_METADATA_THREADS, read_metadata)?;
 
         Ok(file_entries)
     }
@@ -560,11 +561,11 @@ impl MftScanner {
         })
     }
 
-    /// Get file size using Windows API.
+    /// Read the size and the times of a file with one Windows API call.
     ///
-    /// Returns 0 if the file size cannot be determined.
+    /// Returns the default when the file cannot be read.
     #[cfg(windows)]
-    fn get_file_size(path: &str) -> u64 {
+    fn read_file_metadata(path: &str) -> FileMetadata {
         let wide_path: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
 
         let mut file_data: WIN32_FILE_ATTRIBUTE_DATA = unsafe { std::mem::zeroed() };
@@ -577,12 +578,14 @@ impl MftScanner {
             )
             .is_ok()
         };
+        if !success {
+            return FileMetadata::default();
+        }
 
-        if success {
-            // Combine high and low parts into a 64-bit size
-            (u64::from(file_data.nFileSizeHigh) << 32) | u64::from(file_data.nFileSizeLow)
-        } else {
-            0
+        FileMetadata {
+            size: (u64::from(file_data.nFileSizeHigh) << 32) | u64::from(file_data.nFileSizeLow),
+            created_time: system_time(file_data.ftCreationTime),
+            modified_time: system_time(file_data.ftLastWriteTime),
         }
     }
 }
@@ -877,6 +880,19 @@ fn matches_normalized_filter(lowercase_path: &str, normalized_filter: &str) -> b
         || lowercase_path
             .strip_prefix(normalized_filter)
             .is_some_and(|remainder| remainder.starts_with('\\'))
+}
+
+/// Convert a Windows file time, which counts 100 nanosecond steps, or return `None` when the file system sets none.
+#[cfg(windows)]
+fn system_time(file_time: FILETIME) -> Option<SystemTime> {
+    let steps = (u64::from(file_time.dwHighDateTime) << 32) | u64::from(file_time.dwLowDateTime);
+    if steps == 0 {
+        return None;
+    }
+    let since_start = Duration::from_micros(steps / 10) + Duration::from_nanos(steps % 10 * 100);
+    SystemTime::UNIX_EPOCH
+        .checked_sub(FILE_TIME_TO_UNIX_EPOCH)?
+        .checked_add(since_start)
 }
 
 #[cfg(test)]
@@ -1301,7 +1317,7 @@ mod tests {
     #[test]
     fn test_parse_mft_v2_size_always_zero() {
         // MFT entries parsed from USN records always have size 0.
-        // Actual size is resolved later via `get_file_size`.
+        // Actual size is resolved later via `read_file_metadata`.
         let data = build_mft_v2_record(42, 5, 0x20, "file.txt");
         let entry = MftScanner::parse_usn_record(&data).expect("should parse");
         assert_eq!(entry.size, 0);
@@ -2092,7 +2108,10 @@ mod test_resolve_entries {
         let resolved = scanner
             .resolve_entries(entries, &lowercase_filters, |path| {
                 size_requests.lock().unwrap().push(path.to_string());
-                7
+                FileMetadata {
+                    size: 7,
+                    ..FileMetadata::default()
+                }
             })
             .unwrap();
         (resolved, size_requests.into_inner().unwrap())
@@ -2182,7 +2201,10 @@ mod test_resolve_entries {
     }
 
     #[test]
-    fn every_file_gets_the_size_of_its_own_path() {
+    fn every_file_gets_the_size_and_the_times_of_its_own_path() {
+        let time = |path: &str, offset: u64| {
+            Some(SystemTime::UNIX_EPOCH + Duration::from_secs(1_000 * path.len() as u64 + offset))
+        };
         let mut entries = vec![make_entry(30, 5, "Media", true)];
         for index in 0..500_u64 {
             let name = format!("{}.mkv", "x".repeat(usize::try_from(index).unwrap() + 1));
@@ -2190,13 +2212,19 @@ mod test_resolve_entries {
         }
         let scanner = make_test_scanner('D');
         let resolved = scanner
-            .resolve_entries(&entries, &[], |path| path.len() as u64)
+            .resolve_entries(&entries, &[], |path| FileMetadata {
+                size: path.len() as u64,
+                created_time: time(path, 1),
+                modified_time: time(path, 2),
+            })
             .unwrap();
         assert_eq!(resolved.len(), 501);
-        assert_eq!(resolved[0].size, 0);
+        assert_eq!((resolved[0].size, resolved[0].modified_time), (0, None));
         for (index, entry) in resolved.iter().enumerate().skip(1) {
             assert_eq!(entry.mft_reference, Some(99 + index as u64));
             assert_eq!(entry.size, entry.full_path.len() as u64, "{}", entry.full_path);
+            assert_eq!(entry.created_time, time(&entry.full_path, 1), "{}", entry.full_path);
+            assert_eq!(entry.modified_time, time(&entry.full_path, 2), "{}", entry.full_path);
         }
     }
 }
@@ -2475,7 +2503,7 @@ mod test_real_mft_fixtures {
         let entries = parse_fixture(name);
         let lowercase_filters: Vec<String> = filters.iter().map(|filter| filter.to_lowercase()).collect();
         make_test_scanner(drive_letter)
-            .resolve_entries(&entries, &lowercase_filters, |_| 1)
+            .resolve_entries(&entries, &lowercase_filters, |_| FileMetadata::default())
             .unwrap()
             .into_iter()
             .map(|entry| entry.full_path)
@@ -2495,7 +2523,7 @@ mod test_real_mft_fixtures {
     fn paths_by_reference(name: &str, drive_letter: char) -> std::collections::HashMap<u64, String> {
         let entries = parse_fixture(name);
         make_test_scanner(drive_letter)
-            .resolve_entries(&entries, &[], |_| 1)
+            .resolve_entries(&entries, &[], |_| FileMetadata::default())
             .unwrap()
             .into_iter()
             .map(|entry| (entry.mft_reference.unwrap(), entry.full_path))
@@ -2774,7 +2802,9 @@ mod test_path_filter_boundaries {
         let entries = sample_entries();
         let filters = vec!["c:\\users".to_string()];
 
-        let resolved = scanner.resolve_entries(&entries, &filters, |_| 1).unwrap();
+        let resolved = scanner
+            .resolve_entries(&entries, &filters, |_| FileMetadata::default())
+            .unwrap();
         let paths: Vec<&str> = resolved.iter().map(|entry| entry.full_path.as_str()).collect();
 
         assert_eq!(
@@ -2790,7 +2820,9 @@ mod test_path_filter_boundaries {
 
         for raw_filter in ["C:/Users", "C:/Users/", "C:\\Users\\"] {
             let filters = vec![raw_filter.to_string()];
-            let resolved = scanner.resolve_entries(&entries, &filters, |_| 1).unwrap();
+            let resolved = scanner
+                .resolve_entries(&entries, &filters, |_| FileMetadata::default())
+                .unwrap();
             let paths: Vec<&str> = resolved.iter().map(|entry| entry.full_path.as_str()).collect();
             assert_eq!(
                 paths,
@@ -2798,5 +2830,39 @@ mod test_path_filter_boundaries {
                 "filter {raw_filter:?} should match C:\\Users subtree without sibling prefixes"
             );
         }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod test_file_metadata {
+    use std::fs;
+
+    use cli_tools_common::test_support::TempTree;
+
+    use super::*;
+
+    #[test]
+    fn size_and_times_equal_the_standard_library() {
+        let tree = TempTree::new();
+        let path = tree.path().join("file.bin");
+        fs::write(&path, [0_u8; 1234]).unwrap();
+        let expected = fs::metadata(&path).unwrap();
+
+        let metadata = MftScanner::read_file_metadata(&path.to_string_lossy());
+
+        assert_eq!(metadata.size, 1234);
+        assert_eq!(metadata.created_time, Some(expected.created().unwrap()));
+        assert_eq!(metadata.modified_time, Some(expected.modified().unwrap()));
+    }
+
+    #[test]
+    fn missing_file_has_no_size_and_no_times() {
+        let tree = TempTree::new();
+        let missing = tree.path().join("missing.bin");
+
+        assert_eq!(
+            MftScanner::read_file_metadata(&missing.to_string_lossy()),
+            FileMetadata::default()
+        );
     }
 }
