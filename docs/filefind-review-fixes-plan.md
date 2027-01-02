@@ -490,7 +490,7 @@ The scan reports success with no entries and there is no fallback to a walk.
 
 #### 5.4 Smaller items
 
-- [ ] **5.4** `filefind-daemon: close the volume handle when the journal query fails` (P3, traced)
+- [x] **5.4** `filefind-daemon: close the volume handle when the journal query fails` (P3, traced)
 
   `UsnMonitor::new` in [usn.rs](../crates/filefind-daemon/src/usn.rs) (lines 194 to 209) returns early
   after `CreateFileW` when the journal query fails, before the handle has an owner.

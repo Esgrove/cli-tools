@@ -165,7 +165,7 @@ struct JournalRead {
     next_usn: i64,
 }
 
-/// A wrapper around Windows HANDLE that is Send + Sync.
+/// A wrapper around Windows HANDLE that is Send + Sync and closes the handle when it is dropped.
 /// This is safe because we only use the HANDLE for `DeviceIoControl` calls
 /// which are thread-safe for read operations on the same handle.
 #[cfg(windows)]
@@ -191,7 +191,8 @@ impl UsnMonitor {
             .chain(std::iter::once(0))
             .collect();
 
-        let volume_handle = unsafe {
+        // The handle has its owner before the journal query, which fails on a volume without an active journal
+        let volume_handle = SendableHandle::new(unsafe {
             CreateFileW(
                 PCWSTR(volume_path.as_ptr()),
                 // GENERIC_READ
@@ -203,10 +204,10 @@ impl UsnMonitor {
                 None,
             )
             .context("Failed to open volume for USN Journal access")?
-        };
+        });
 
         // Query the USN Journal to get the journal ID
-        let journal_data = Self::query_usn_journal_static(volume_handle)?;
+        let journal_data = Self::query_usn_journal_static(volume_handle.get())?;
 
         debug!(
             "Opened USN Journal for {}:\\ (Journal ID: {}, First USN: {}, Next USN: {})",
@@ -215,7 +216,7 @@ impl UsnMonitor {
 
         Ok(Self {
             drive_letter,
-            volume_handle: SendableHandle::new(volume_handle),
+            volume_handle,
             last_usn,
             journal_id: journal_data.UsnJournalID,
             shutdown: Arc::new(AtomicBool::new(false)),
@@ -528,15 +529,6 @@ impl UsnMonitor {
     }
 }
 
-#[cfg(windows)]
-impl Drop for UsnMonitor {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = CloseHandle(self.volume_handle.get());
-        }
-    }
-}
-
 impl UsnChange {
     /// Check if this change represents a file creation.
     #[must_use]
@@ -577,6 +569,15 @@ impl UsnChange {
     #[must_use]
     pub const fn is_close(&self) -> bool {
         self.reason & reason_flags::USN_REASON_CLOSE != 0
+    }
+}
+
+#[cfg(windows)]
+impl Drop for SendableHandle {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
     }
 }
 
