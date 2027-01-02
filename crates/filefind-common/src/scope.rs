@@ -137,6 +137,13 @@ enum ExcludeMatcher {
     Contains(String),
     /// `prefix*` matches paths starting with the prefix.
     Prefix(String),
+    /// A rule that starts with a separator matches the path it names and everything below it.
+    Rooted {
+        /// The rule without trailing separators.
+        root: String,
+        /// The separator of this form.
+        separator: char,
+    },
     /// Any other rule matches a run of whole path components, stored without outer separators.
     Components {
         /// The rule without leading or trailing separators.
@@ -509,8 +516,15 @@ impl ExcludeMatcher {
         if let Some(prefix) = normalized_pattern.strip_suffix('*') {
             return Self::Prefix(prefix.to_string());
         }
+        let run = normalized_pattern.trim_matches(separator);
+        if normalized_pattern.starts_with(separator) && !run.is_empty() {
+            return Self::Rooted {
+                root: normalized_pattern.trim_end_matches(separator).to_string(),
+                separator,
+            };
+        }
         Self::Components {
-            run: normalized_pattern.trim_matches(separator).to_string(),
+            run: run.to_string(),
             separator,
         }
     }
@@ -521,6 +535,9 @@ impl ExcludeMatcher {
             Self::Suffix { suffix, separator } => ends_a_component(normalized_path, suffix, *separator),
             Self::Contains(inner) => normalized_path.contains(inner.as_str()),
             Self::Prefix(prefix) => normalized_path.starts_with(prefix.as_str()),
+            Self::Rooted { root, separator } => {
+                is_within_normalized_root(path_from_root(normalized_path, *separator), root, *separator)
+            }
             Self::Components { run, separator } => contains_component_run(normalized_path, run, *separator),
         }
     }
@@ -832,6 +849,14 @@ fn contains_component_run(path: &str, run: &str, separator: char) -> bool {
         search_start = start + run.chars().next().map_or(1, char::len_utf8);
     }
     false
+}
+
+/// Return `path` without the drive letter in front of its root, since a rule such as `\\data` names no drive.
+fn path_from_root(path: &str, separator: char) -> &str {
+    match path.split_once(':') {
+        Some((drive, rest)) if separator == '\\' && drive.len() == 1 && rest.starts_with(separator) => rest,
+        _ => path,
+    }
 }
 
 /// Return whether `suffix` occurs in `path` at the end or directly before a separator.
@@ -1249,6 +1274,39 @@ mod test_scope_prepared_rules {
         assert!(star.is_excluded(r"C:\anything", None));
         let double_star = scope_with_exclude("**");
         assert!(double_star.is_excluded(r"C:\anything", None));
+    }
+
+    #[test]
+    fn exclusions_that_start_with_a_separator_match_only_from_the_root() {
+        let unix = scope_with_exclude("/data/cache");
+        for path in ["/data/cache", "/data/cache/x", "/DATA/Cache/x/y"] {
+            assert!(unix.is_excluded(path, None), "{path}");
+        }
+        for path in ["/backup/data/cache/x", "/data/cached/x", "/data"] {
+            assert!(!unix.is_excluded(path, None), "{path}");
+        }
+
+        let share = scope_with_exclude(r"\\nas\media\skip\");
+        for path in [r"\\nas\media\skip", r"\\NAS\media\Skip\x", "//nas/media/skip/x"] {
+            assert!(share.is_excluded(path, None), "{path}");
+        }
+        for path in [
+            r"\\other\backup\nas\media\skip\x",
+            r"C:\nas\media\skip\x",
+            r"\\nas\media\skipped",
+        ] {
+            assert!(!share.is_excluded(path, None), "{path}");
+        }
+
+        // A rooted path without a drive is that path on every drive.
+        let rooted = scope_with_exclude(r"\data\cache");
+        assert!(rooted.is_excluded(r"D:\Data\Cache\x", None));
+        assert!(!rooted.is_excluded(r"D:\backup\data\cache\x", None));
+
+        let name = scope_with_exclude("cache");
+        for path in ["/cache/x", "/backup/data/cache/x", r"C:\a\b\cache"] {
+            assert!(name.is_excluded(path, None), "{path}");
+        }
     }
 
     #[test]

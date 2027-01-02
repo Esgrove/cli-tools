@@ -661,7 +661,7 @@ and the tools stop queuing their changes, both without a message.
 
 #### 7.3 Smaller items
 
-- [ ] **7.3** `filefind-common: anchor an absolute exclude rule at the root` (P3, traced)
+- [x] **7.3** `filefind-common: anchor an absolute exclude rule at the root` (P3, traced)
 
   A rule such as `/data/cache` or `\\nas\media\skip` becomes a run of components (lines 490 to 493)
   that matches anywhere, so `/backup/data/cache/x` is excluded too,

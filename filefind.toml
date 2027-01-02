@@ -30,6 +30,7 @@
 # Directories to exclude from indexing (case-insensitive).
 # Plain entries match whole path components: "Epic" skips "D:\Games\Epic\..."
 # but not "D:\Videos\EpicTrailer.mp4". Use "*text*" to match any substring.
+# A rule that starts with a separator, such as "/data/cache", matches only from the root of a path.
 # Recycle bins and system folders are always excluded on every drive and share:
 # "$Recycle.Bin", "RECYCLER", "System Volume Information", "#recycle", and "@Recycle".
 # Without this option "C:\Windows" is excluded, and an empty list excludes nothing more.
