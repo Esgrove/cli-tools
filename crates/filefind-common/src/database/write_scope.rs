@@ -1067,6 +1067,29 @@ pub(super) fn windows_backslash_spelling(path: &str) -> Cow<'_, str> {
     }
 }
 
+/// Return the spellings of the directory `path` whose entries belong to its subtree, as they are stored.
+///
+/// A Windows path written with forward slashes also stands for its backslash spelling
+/// when `include_backslash_spelling` is set.
+/// A trailing separator is part of the spelling, so such a path names only an entry that is stored with it.
+pub fn subtree_roots(path: &str, include_backslash_spelling: bool) -> Vec<Cow<'_, str>> {
+    let mut roots = vec![Cow::Borrowed(path)];
+    if include_backslash_spelling
+        && !is_unix_path_key(path)
+        && let Cow::Owned(backslash_path) = windows_backslash_spelling(path)
+    {
+        roots.push(Cow::Owned(backslash_path));
+    }
+    roots
+}
+
+/// Return the separators that continue the directory `path` to the paths below it, in ascending order.
+///
+/// A Unix path nests only below "/", since "\\" is a file name character there.
+pub fn subtree_separators(path: &str) -> &'static [char] {
+    if is_unix_path_key(path) { &['/'] } else { &['/', '\\'] }
+}
+
 /// Return the half-open lexicographic range `[start, end)` covering all strings starting with `prefix` + `separator`.
 ///
 /// Supports `/` (`0x2F` -> `0x30` `'0'`) and `\` (`0x5C` -> `0x5D` `']'`).
@@ -1210,45 +1233,18 @@ fn collect_subtree_entries(
     include_backslash_spelling: bool,
 ) -> Result<Vec<(String, StoredFile)>> {
     let mut results = Vec::new();
-    let mut seen = HashSet::new();
-
-    if is_unix_path_key(path) {
-        if let Some(guard) = table.get(path)? {
-            results.push((path.to_string(), guard.value()));
-        }
-        let (start, end) = subtree_range_bounds(path, '/');
-        for row in table.range(start.as_str()..end.as_str())? {
-            let (key_guard, value_guard) = row?;
-            results.push((key_guard.value().to_string(), value_guard.value()));
-        }
-        return Ok(results);
-    }
-
-    let backslash_path = windows_backslash_spelling(path);
-    let roots: Vec<&str> = if include_backslash_spelling && backslash_path.as_ref() != path {
-        vec![path, backslash_path.as_ref()]
-    } else {
-        vec![path]
-    };
-
-    for root in roots {
-        if let Some(guard) = table.get(root)?
-            && seen.insert(root.to_string())
-        {
+    for root in subtree_roots(path, include_backslash_spelling) {
+        if let Some(guard) = table.get(root.as_ref())? {
             results.push((root.to_string(), guard.value()));
         }
-        for separator in ['\\', '/'] {
-            let (start, end) = subtree_range_bounds(root, separator);
+        for &separator in subtree_separators(path) {
+            let (start, end) = subtree_range_bounds(&root, separator);
             for row in table.range(start.as_str()..end.as_str())? {
                 let (key_guard, value_guard) = row?;
-                let key = key_guard.value().to_string();
-                if seen.insert(key.clone()) {
-                    results.push((key, value_guard.value()));
-                }
+                results.push((key_guard.value().to_string(), value_guard.value()));
             }
         }
     }
-
     Ok(results)
 }
 

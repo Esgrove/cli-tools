@@ -752,7 +752,7 @@ and the tools stop queuing their changes, both without a message.
   Test: with `/r/A/A.txt` and `/r/a/a.txt`, the prefix `/r/A` returns only the first.
   Fix: compare exactly for a Unix path and without case for a Windows one.
 
-- [ ] **9.6** `filefind-common: select the same subtree in memory as in the database` (P3, latent)
+- [x] **9.6** `filefind-common: select the same subtree in memory as in the database` (P3, latent)
 
   `collect_subtree_paths` (`memory_index.rs`, lines 817 to 845)
   ignores the backslash spelling of a prefix written with forward slashes,

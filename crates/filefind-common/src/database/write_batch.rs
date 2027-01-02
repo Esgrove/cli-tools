@@ -785,6 +785,43 @@ mod test_write_batch_equivalence {
     }
 
     #[test]
+    fn subtree_changes_select_the_same_entries_in_memory_for_every_spelling() {
+        let run = assert_equivalent(&[
+            Step::DeleteSubtree("C:/Media/Shows"),
+            Step::Insert(file(VOLUME, "C:\\Media\\again.mkv", 40)),
+        ]);
+        assert!(
+            indexed_paths(&run.database)
+                .iter()
+                .all(|path| !path.starts_with("C:\\Media\\Shows"))
+        );
+
+        let run = assert_equivalent(&[Step::MoveDirectory {
+            from: "C:\\Media\\Movies",
+            to: "C:/Media/Shows",
+        }]);
+        assert!(indexed_paths(&run.database).contains(&"C:/Media/Shows\\film.mkv".to_string()));
+        assert!(!indexed_paths(&run.database).contains(&"C:\\Media\\Shows\\a.mkv".to_string()));
+
+        // A source is found only in its stored spelling.
+        let run = assert_equivalent(&[Step::MoveDirectory {
+            from: "C:/Media/Shows",
+            to: "C:\\Media\\Other",
+        }]);
+        assert!(run.committed.revision().is_none());
+
+        // A prefix with a trailing separator names only an entry that is stored with it.
+        let run = assert_equivalent(&[
+            Step::Insert(directory(VOLUME, "D:\\", 41)),
+            Step::Insert(file(VOLUME, "D:\\kept.mkv", 42)),
+            Step::DeleteSubtree("D:\\"),
+        ]);
+        let paths = indexed_paths(&run.database);
+        assert!(paths.contains(&"D:\\kept.mkv".to_string()));
+        assert!(!paths.contains(&"D:\\".to_string()));
+    }
+
+    #[test]
     fn a_batch_that_changes_nothing_commits_nothing() {
         let database = seeded_database();
         let revision = database.index_revision().unwrap();

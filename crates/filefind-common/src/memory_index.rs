@@ -15,6 +15,7 @@ use cli_tools_common::system_time_to_unix_seconds;
 
 use crate::database::schema::{StoredFile, unix_to_system_time};
 use crate::database::search::lowercase_for_search;
+use crate::database::write_scope::{subtree_roots, subtree_separators};
 use crate::database::{
     Database, DatabaseStats, DirectoryMoveOutcome, SimultaneousFileMove, SimultaneousMoveCounts, SnapshotVisitor,
     VolumeStats,
@@ -376,7 +377,7 @@ impl MemoryIndex {
 
     /// Remove the entry at `path_prefix` and every descendant under it, returning the count removed.
     pub fn delete_files_under_path(&mut self, path_prefix: &str) -> usize {
-        let matching_paths = self.collect_subtree_paths(path_prefix);
+        let matching_paths = self.collect_subtree_paths(path_prefix, true);
         self.delete_files_by_paths(&matching_paths)
     }
 
@@ -423,7 +424,7 @@ impl MemoryIndex {
 
     /// Rebase `old_prefix` and all its descendants onto `new_prefix`, returning the moved count.
     pub fn rebase_files_under_path(&mut self, old_prefix: &str, new_prefix: &str, new_name: &str) -> usize {
-        let subtree_paths = self.collect_subtree_paths(old_prefix);
+        let subtree_paths = self.collect_subtree_paths(old_prefix, false);
         if subtree_paths.is_empty() {
             return 0;
         }
@@ -489,12 +490,12 @@ impl MemoryIndex {
         if old_prefix == new_prefix {
             return DirectoryMoveOutcome::default();
         }
-        let source_paths = self.collect_subtree_paths(old_prefix);
+        let source_paths = self.collect_subtree_paths(old_prefix, false);
         if source_paths.is_empty() {
             return DirectoryMoveOutcome::default();
         }
         let target_mount = self.volume_for_path(new_prefix);
-        let destination_paths = self.collect_subtree_paths(new_prefix);
+        let destination_paths = self.collect_subtree_paths(new_prefix, true);
 
         let mut rebased = Vec::with_capacity(source_paths.len());
         let mut pruned = 0usize;
@@ -822,36 +823,18 @@ impl MemoryIndex {
         self.generation = self.generation.wrapping_add(1);
     }
 
-    /// Collect all live `full_path` keys equal to or strictly nested under `path_prefix`, in ascending order.
-    ///
-    /// A Unix path nests only below "/", since "\\" is a file name character there,
-    /// and any other path nests below either separator.
-    fn collect_subtree_paths(&self, path_prefix: &str) -> Vec<String> {
-        if crate::scope::is_unix_path_key(path_prefix) {
-            let trimmed = path_prefix.trim_end_matches('/');
-            if trimmed.is_empty() {
-                return self.paths_with_prefix("/").map(str::to_string).collect();
-            }
-            return self.collect_directory_paths(trimmed, &["/"]);
-        }
-        self.collect_directory_paths(path_prefix.trim_end_matches(['\\', '/']), &["/", "\\"])
-    }
-
-    /// Collect the path `directory` and every path that continues it with one of `separators`.
-    ///
-    /// `directory` has no trailing separator, and `separators` are in ascending order.
-    /// A spelling of the directory with trailing separators is one of the continuing paths.
-    fn collect_directory_paths(&self, directory: &str, separators: &[&str]) -> Vec<String> {
+    /// Collect the live paths of the directory `path` and everything below it,
+    /// the same entries that a subtree change of the database selects.
+    fn collect_subtree_paths(&self, path: &str, include_backslash_spelling: bool) -> Vec<String> {
         let mut paths = Vec::new();
-        if self.by_path.contains_key(directory) {
-            paths.push(directory.to_string());
-        }
-        let mut child_prefix = String::with_capacity(directory.len() + 1);
-        for separator in separators {
-            child_prefix.clear();
-            child_prefix.push_str(directory);
-            child_prefix.push_str(separator);
-            paths.extend(self.paths_with_prefix(&child_prefix).map(str::to_string));
+        for root in subtree_roots(path, include_backslash_spelling) {
+            if self.by_path.contains_key(root.as_ref()) {
+                paths.push(root.to_string());
+            }
+            for separator in subtree_separators(path) {
+                let child_prefix = format!("{root}{separator}");
+                paths.extend(self.paths_with_prefix(&child_prefix).map(str::to_string));
+            }
         }
         paths
     }
@@ -1513,30 +1496,24 @@ mod test_memory_index_path_index {
 
     /// The subtree paths found by checking every indexed path, the reference for the range lookups.
     fn scanned_subtree_paths(index: &MemoryIndex, path_prefix: &str) -> Vec<String> {
-        let paths = index.by_path.keys().map(ToString::to_string);
-        let mut matching: Vec<String> = if crate::scope::is_unix_path_key(path_prefix) {
-            let trimmed = path_prefix.trim_end_matches('/');
-            if trimmed.is_empty() {
-                paths.filter(|path| path.starts_with('/')).collect()
-            } else {
-                let slash_prefix = format!("{trimmed}/");
-                paths
-                    .filter(|path| path == path_prefix || path == trimmed || path.starts_with(&slash_prefix))
-                    .collect()
-            }
+        let is_unix = crate::scope::is_unix_path_key(path_prefix);
+        let roots = if is_unix {
+            vec![path_prefix.to_string()]
         } else {
-            let trimmed = path_prefix.trim_end_matches(['\\', '/']);
-            let slash_prefix = format!("{trimmed}/");
-            let backslash_prefix = format!("{trimmed}\\");
-            paths
-                .filter(|path| {
-                    path == path_prefix
-                        || path == trimmed
-                        || path.starts_with(&slash_prefix)
-                        || path.starts_with(&backslash_prefix)
-                })
-                .collect()
+            vec![path_prefix.to_string(), path_prefix.replace('/', "\\")]
         };
+        let mut matching: Vec<String> = index
+            .by_path
+            .keys()
+            .map(ToString::to_string)
+            .filter(|path| {
+                roots.iter().any(|root| {
+                    path == root
+                        || path.starts_with(&format!("{root}/"))
+                        || (!is_unix && path.starts_with(&format!("{root}\\")))
+                })
+            })
+            .collect();
         matching.sort();
         matching
     }
@@ -1545,7 +1522,7 @@ mod test_memory_index_path_index {
     fn subtree_paths_match_a_scan_of_every_path() {
         let index = tricky_index();
         for prefix in PREFIXES {
-            let mut found = index.collect_subtree_paths(prefix);
+            let mut found = index.collect_subtree_paths(prefix, true);
             let unique_count = found.iter().collect::<HashSet<_>>().len();
             assert_eq!(unique_count, found.len(), "duplicate paths for prefix {prefix:?}");
             found.sort();
@@ -1559,13 +1536,13 @@ mod test_memory_index_path_index {
         assert!(index.delete_file_by_path("C:\\a\\x"));
         assert!(index.delete_file_by_path("/data/dir"));
         for prefix in PREFIXES {
-            let mut found = index.collect_subtree_paths(prefix);
+            let mut found = index.collect_subtree_paths(prefix, true);
             found.sort();
             assert_eq!(found, scanned_subtree_paths(&index, prefix), "prefix {prefix:?}");
         }
         index.compact();
         for prefix in PREFIXES {
-            let mut found = index.collect_subtree_paths(prefix);
+            let mut found = index.collect_subtree_paths(prefix, true);
             found.sort();
             assert_eq!(
                 found,
@@ -1659,8 +1636,8 @@ mod test_memory_index_path_index {
         }
         for prefix in PREFIXES {
             assert_eq!(
-                loaded.collect_subtree_paths(prefix),
-                upserted.collect_subtree_paths(prefix),
+                loaded.collect_subtree_paths(prefix, true),
+                upserted.collect_subtree_paths(prefix, true),
                 "prefix {prefix:?}"
             );
         }

@@ -22,7 +22,7 @@ pub(crate) mod schema;
 pub(crate) mod search;
 mod subtree;
 mod write_batch;
-mod write_scope;
+pub(crate) mod write_scope;
 
 pub use duplicates::{DuplicateMatch, DuplicateOptions};
 pub use schema::{DEFAULT_DATABASE_FILENAME, INDEX_SCHEMA_COMPONENT, INDEX_SCHEMA_VERSION};
