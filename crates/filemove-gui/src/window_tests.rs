@@ -27,10 +27,10 @@ use gpui_kit::{
 
 use crate::closing::QUIT_KEYS;
 use crate::control_ids::{
-    ANSWER_OVERWRITE, ANSWER_SKIP, APPLY_TO_ALL, CONFLICT, COPY_PROBLEMS, COPY_SELECTION, DRIVE_TYPE, EMPTY_HINT,
-    FILES, HANDLE, JOB_ROW, MAIN_MENU, MAX_JOBS, MENU, MOVE_SELECTION, NEVER_ASK, ONLY_PROBLEMS, PAUSE, QUIT_NOW,
-    REMOVE, REMOVE_FILE, RESUME, RETRY, SETTINGS, STOP, UNATTENDED, VERIFICATION, VERIFY, WHOLE_TEXT, file_cell,
-    limit_control, of_job,
+    ANSWER_OVERWRITE, ANSWER_SKIP, APPLY_TO_ALL, CONFLICT, COPY_PROBLEMS, COPY_SELECTION, DISMISS_ERROR, DRIVE_TYPE,
+    EMPTY_HINT, ERROR_LINE, FILES, HANDLE, JOB_ROW, MAIN_MENU, MAX_JOBS, MENU, MOVE_SELECTION, NEVER_ASK,
+    ONLY_PROBLEMS, PAUSE, QUIT_NOW, REMOVE, REMOVE_FILE, RESUME, RETRY, SETTINGS, STOP, UNATTENDED, VERIFICATION,
+    VERIFY, WHOLE_TEXT, file_cell, limit_control, of_job,
 };
 #[cfg(windows)]
 use crate::control_ids::{BYPASS_KEY, EXPLORER};
@@ -153,6 +153,33 @@ async fn queue_of_four(fixture: &Fixture, cx: &mut TestAppContext) -> [JobId; 4]
 /// The numbers of the jobs from the first to the last.
 fn order(fixture: &Fixture) -> Vec<u64> {
     fixture.queue.jobs().iter().map(|job| job.id.0).collect()
+}
+
+#[gpui_kit::test]
+async fn an_error_stays_until_it_is_dismissed(cx: &mut TestAppContext) {
+    let (fixture, gate) = Fixture::with_gate(cx);
+    let id = fixture.copy(&["one.txt"]);
+    fixture.wait_for_state(cx, id, JobState::Running).await;
+    let error = "The job cannot be changed. ".repeat(20);
+    fixture.view.update(cx, |view, cx| {
+        view.show_result(Err(anyhow::anyhow!(error.clone())), cx);
+    });
+    // A command that succeeds does not hide it.
+    fixture.drive(cx, |window, cx| window.click(of_job(PAUSE, id), cx));
+    assert_eq!(fixture.job(id).state, JobState::Paused);
+    fixture.drive(cx, |window, cx| {
+        let line = window.find(ERROR_LINE);
+        assert_eq!(line.label(), Some(error.as_str()));
+        // The text is on one line, and the buttons beside it stay in the window.
+        assert!(line.bounds().size.height < px(30.0), "{:?}", line.bounds());
+        assert!(window.find(SETTINGS).visible());
+        window.hover(ERROR_LINE, cx);
+    });
+    assert_eq!(tooltip(&fixture, cx), Some(error));
+
+    fixture.drive(cx, |window, cx| window.click(DISMISS_ERROR, cx));
+    fixture.drive(cx, |window, _| assert!(window.try_find(ERROR_LINE).is_none()));
+    gate.open();
 }
 
 #[gpui_kit::test]

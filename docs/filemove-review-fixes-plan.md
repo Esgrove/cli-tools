@@ -303,7 +303,7 @@ One commit each, in any order.
   Write the time as "3:12 left" in `JobRow::rate_text`.
   A focused row takes Space for pause and continue, and Delete for removing a job that ended.
 
-- [ ] **4.11** `filemove-gui: keep the error line readable`
+- [x] **4.11** `filemove-gui: keep the error line readable`
 
   The line at the bottom does not truncate, cannot be dismissed, and is cleared by the next command.
   Truncate it with a tooltip, add a button that dismisses it,

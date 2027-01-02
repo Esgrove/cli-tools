@@ -11,6 +11,7 @@ use cli_tools_filemove::{JobCommand, JobId, JobQueue, WindowRequest};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::menu::DropdownMenu as _;
 use gpui_kit::component::{ActiveTheme as _, IconName, Sizable as _};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     Anchor, AnyWindowHandle, Context, Div, ExternalPaths, InteractiveElement as _, IntoElement, ParentElement as _,
     Render, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, TestSupportExt as _, Window, div,
@@ -19,13 +20,14 @@ use gpui_kit::{
 use crate::all_jobs::MainMenu;
 use crate::attention::Attention;
 use crate::closing::WindowActions;
-use crate::control_ids::{EMPTY_HINT, JOB_ROW, MAIN_MENU, SETTINGS, of_job};
+use crate::control_ids::{DISMISS_ERROR, EMPTY_HINT, ERROR_LINE, JOB_ROW, MAIN_MENU, SETTINGS, of_job};
 use crate::file_table::FileTable;
 use crate::job_row::{JobRow, update_rows};
 use crate::overall::OverallProgress;
 use crate::session::{QueueUpdate, Session, watch};
 use crate::settings_window;
 use crate::taskbar::TaskbarButton;
+use crate::text_tooltip::whole_text;
 use crate::theme::{color, follow_system, palette};
 
 /// Name of the app in its window title.
@@ -63,7 +65,7 @@ pub struct AppView {
     taskbar: TaskbarButton,
     /// What the user was called for already.
     attention: Attention,
-    /// Why the latest command was refused.
+    /// Why the last command that failed was refused, until the user dismisses it.
     pub(crate) error: Option<SharedString>,
     /// When the rows were last read. Updates from before that are out of date.
     updated: Instant,
@@ -152,9 +154,11 @@ impl AppView {
         .detach();
     }
 
-    /// Show what a command did, or why it was refused.
+    /// Show what a command did, or why it was refused. A command that succeeds keeps the error of an earlier one.
     pub(crate) fn show_result(&mut self, result: Result<()>, cx: &mut Context<Self>) {
-        self.error = result.err().map(|error| format!("{error:#}").into());
+        if let Err(error) = result {
+            self.error = Some(format!("{error:#}").into());
+        }
         let time = Instant::now();
         self.update(
             QueueUpdate {
@@ -206,14 +210,34 @@ impl AppView {
             .px_2()
             .pb_1()
             .text_sm()
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .px_1()
-                    .text_color(color(palette(cx).danger))
-                    .children(self.error.clone()),
-            )
+            .child(div().flex().flex_1().min_w_0().items_center().gap_1().px_1().when_some(
+                self.error.clone(),
+                |line, error| {
+                    line.child(
+                        div()
+                            .id(ERROR_LINE)
+                            .aria_label(error.clone())
+                            .test_support()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(color(palette(cx).danger))
+                            .tooltip(whole_text(error.clone()))
+                            .child(error),
+                    )
+                    .child(
+                        Button::new(DISMISS_ERROR)
+                            .icon(IconName::Close)
+                            .tooltip("Dismiss")
+                            .accessibility_label("Dismiss the message")
+                            .ghost()
+                            .xsmall()
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                view.error = None;
+                                cx.notify();
+                            })),
+                    )
+                },
+            ))
             .child(
                 Button::new(SETTINGS)
                     .icon(IconName::Settings)

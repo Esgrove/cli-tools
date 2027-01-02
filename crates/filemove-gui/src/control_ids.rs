@@ -80,6 +80,12 @@ pub const CLEAR_SELECTION: &str = "selection-clear";
 /// Says how to add files while there are no jobs.
 pub const EMPTY_HINT: &str = "empty-hint";
 
+/// Why a command was refused.
+pub const ERROR_LINE: &str = "error-line";
+
+/// Takes the message about a refused command away.
+pub const DISMISS_ERROR: &str = "error-dismiss";
+
 /// Opens the menu of the window.
 pub const MAIN_MENU: &str = "main-menu";
 
