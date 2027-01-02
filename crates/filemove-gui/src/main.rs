@@ -9,6 +9,7 @@
 extern crate gpui_kit as gpui;
 
 mod app;
+mod attention;
 mod closing;
 mod conflict_panel;
 mod control_ids;

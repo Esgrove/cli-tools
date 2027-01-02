@@ -250,7 +250,7 @@ Update `crates/filemove-gui/README.md` in the task that changes keys or adds a w
   The empty list says how to add files instead of only "No transfers".
   Test: a drop event with two paths fills the selection, and the empty list shows the hint.
 
-- [ ] **4.5** `filemove-gui: call for attention when a job asks or fails`
+- [x] **4.5** `filemove-gui: call for attention when a job asks or fails`
 
   The close button minimizes by default, and a question or a failure then only changes the color of the taskbar button.
   Flash the taskbar button in `taskbar.rs` when a job starts to ask, fails, or finishes with failed files

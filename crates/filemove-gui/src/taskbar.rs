@@ -1,4 +1,4 @@
-//! The progress on the taskbar button of the window, which only Windows has.
+//! The progress on the taskbar button of the window and its flashing, which only Windows has.
 
 #[cfg(windows)]
 use gpui_kit::Window;
@@ -12,6 +12,8 @@ use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::UI::Shell::{
     ITaskbarList3, TBPF_ERROR, TBPF_INDETERMINATE, TBPF_NOPROGRESS, TBPF_NORMAL, TBPF_PAUSED, TaskbarList,
 };
+#[cfg(windows)]
+use windows::Win32::UI::WindowsAndMessaging::{FLASHW_TIMERNOFG, FLASHW_TRAY, FLASHWINFO, FlashWindowEx};
 
 use crate::overall::OverallProgress;
 #[cfg(windows)]
@@ -20,6 +22,10 @@ use crate::overall::ProgressKind;
 /// Steps of the progress bar on the button.
 #[cfg(windows)]
 const STEPS: u64 = 1000;
+
+/// Flashes before the button keeps its color.
+#[cfg(windows)]
+const FLASH_COUNT: u32 = 3;
 
 /// The taskbar button of one window.
 pub struct TaskbarButton {
@@ -46,6 +52,26 @@ impl TaskbarButton {
         Self {
             shown: OverallProgress::default(),
         }
+    }
+
+    /// Flash the button until the window comes to the front.
+    #[cfg(windows)]
+    #[expect(unsafe_code, reason = "calling the Win32 window API")]
+    pub fn flash(&self) {
+        let Some((window, _)) = &self.button else {
+            return;
+        };
+        let flash = FLASHWINFO {
+            cbSize: size_of::<FLASHWINFO>() as u32,
+            hwnd: *window,
+            dwFlags: FLASHW_TRAY | FLASHW_TIMERNOFG,
+            uCount: FLASH_COUNT,
+            // The rate at which the cursor blinks.
+            dwTimeout: 0,
+        };
+        // SAFETY: the structure is complete, and a handle of a closed window only makes the call fail.
+        // The result is the earlier state of the window and not an error.
+        let _ = unsafe { FlashWindowEx(&raw const flash) };
     }
 
     /// Show the progress of the jobs, and return whether it differs from the shown one.

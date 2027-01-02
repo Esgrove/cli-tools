@@ -17,8 +17,8 @@ use cli_tools_common::test_support::TempTree;
 use cli_tools_filemove::config::FilemoveConfig;
 use cli_tools_filemove::test_support::{Gate, HookedBackend};
 use cli_tools_filemove::{
-    IndexSync, JobId, JobLocks, JobQueue, JobState, JobStatus, Operation, QueueSetup, SystemBackend, TransferBackend,
-    TransferJob, WindowRequest,
+    IndexSync, JobId, JobLocks, JobQueue, JobSnapshot, JobState, JobStatus, Operation, QueueSetup, SystemBackend,
+    TransferBackend, TransferJob, TransferOptions, WindowRequest,
 };
 use gpui_kit::test::{TestAppContextExt as _, TestWindowExt as _};
 use gpui_kit::{
@@ -208,5 +208,22 @@ impl Fixture {
                 .any(|row| row.id() == id && row.status.state == state)
         })
         .await;
+    }
+}
+
+/// A copy of "from" into "to" that did nothing so far.
+pub fn job_status(id: u64, state: JobState) -> JobStatus {
+    JobStatus {
+        id: JobId(id),
+        operation: Operation::Copy,
+        source: PathBuf::from("from"),
+        source_count: 1,
+        target: PathBuf::from("to"),
+        options: TransferOptions::default(),
+        state,
+        progress: JobSnapshot::default(),
+        wait: None,
+        conflict: None,
+        message: None,
     }
 }

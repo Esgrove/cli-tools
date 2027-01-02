@@ -16,6 +16,7 @@ use gpui_kit::{
     Render, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, TestSupportExt as _, Window, div,
 };
 
+use crate::attention::Attention;
 use crate::closing::{OpenSettings, Quit, WindowActions};
 use crate::control_ids::{EMPTY_HINT, MAIN_MENU, SETTINGS};
 use crate::file_table::FileTable;
@@ -59,6 +60,8 @@ pub struct AppView {
     pub(crate) settings_window: Option<AnyWindowHandle>,
     /// The taskbar button of the window.
     taskbar: TaskbarButton,
+    /// What the user was called for already.
+    attention: Attention,
     /// Why the latest command was refused.
     error: Option<SharedString>,
     /// When the rows were last read. Updates from before that are out of date.
@@ -94,6 +97,7 @@ impl AppView {
             apply_to_all: HashSet::new(),
             settings_window: None,
             taskbar: TaskbarButton::new(window),
+            attention: Attention::default(),
             error: None,
             updated: Instant::now(),
             _subscriptions: vec![follow_system(window, cx)],
@@ -182,6 +186,14 @@ impl AppView {
         }
     }
 
+    /// Flash the taskbar button when a job needs the user, who does not look at the window.
+    fn call_for_attention(&mut self, window: &Window) {
+        if self.attention.is_needed(&self.rows) && !window.is_window_active() {
+            #[cfg(windows)]
+            self.taskbar.flash();
+        }
+    }
+
     /// The line at the bottom with the latest problem and the settings.
     fn render_bar(&self, cx: &Context<Self>) -> Div {
         div()
@@ -244,6 +256,7 @@ impl AppView {
                 let shown = view.update_in(cx, |view, window, cx| {
                     view.update(update, cx);
                     view.show_overall_progress(window);
+                    view.call_for_attention(window);
                 });
                 if shown.is_err() {
                     break;

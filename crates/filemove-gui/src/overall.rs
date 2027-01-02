@@ -72,37 +72,27 @@ impl OverallProgress {
 
 #[cfg(test)]
 mod test_overall_progress {
-    use std::path::PathBuf;
     use std::time::{Duration, Instant};
 
-    use cli_tools_filemove::{JobId, JobSnapshot, JobStatus, Operation, TransferOptions};
+    use cli_tools_filemove::JobSnapshot;
 
     use super::*;
+    use crate::test_helpers::job_status;
 
     const MIB: u64 = 1024 * 1024;
 
     /// A job of 100 MiB.
     fn row(state: JobState, mebibytes_done: u64) -> JobRow {
-        JobRow::new(JobStatus {
-            id: JobId(1),
-            operation: Operation::Copy,
-            source: PathBuf::from("from"),
-            source_count: 1,
-            target: PathBuf::from("to"),
-            options: TransferOptions::default(),
-            state,
-            progress: JobSnapshot {
-                is_planned: true,
-                files_total: 10,
-                bytes_total: 100 * MIB,
-                bytes_done: mebibytes_done * MIB,
-                bytes_copied: mebibytes_done * MIB,
-                ..JobSnapshot::default()
-            },
-            wait: None,
-            conflict: None,
-            message: None,
-        })
+        let mut status = job_status(1, state);
+        status.progress = JobSnapshot {
+            is_planned: true,
+            files_total: 10,
+            bytes_total: 100 * MIB,
+            bytes_done: mebibytes_done * MIB,
+            bytes_copied: mebibytes_done * MIB,
+            ..JobSnapshot::default()
+        };
+        JobRow::new(status)
     }
 
     #[test]

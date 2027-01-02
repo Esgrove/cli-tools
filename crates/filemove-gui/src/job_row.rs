@@ -304,33 +304,16 @@ fn format_time_left(time: Duration) -> String {
 
 #[cfg(test)]
 mod test_job_row {
-    use std::path::PathBuf;
-
-    use cli_tools_filemove::{Operation, TransferOptions, WaitReason};
+    use cli_tools_filemove::WaitReason;
 
     use super::*;
+    use crate::test_helpers::job_status;
 
     const MIB: u64 = 1024 * 1024;
 
-    fn status(id: u64, state: JobState) -> JobStatus {
-        JobStatus {
-            id: JobId(id),
-            operation: Operation::Copy,
-            source: PathBuf::from("from"),
-            source_count: 1,
-            target: PathBuf::from("to"),
-            options: TransferOptions::default(),
-            state,
-            progress: JobSnapshot::default(),
-            wait: None,
-            conflict: None,
-            message: None,
-        }
-    }
-
     /// A job of 100 files with 100 MiB that copied this many of them.
     fn running(mebibytes: u64) -> JobStatus {
-        let mut status = status(1, JobState::Running);
+        let mut status = job_status(1, JobState::Running);
         status.progress = JobSnapshot {
             files_total: 100,
             bytes_total: 100 * MIB,
@@ -372,7 +355,7 @@ mod test_job_row {
         assert_eq!(row.fraction(), None);
         assert_eq!(row.time_left(), None);
         assert_eq!(row.files_text(), "90 files left");
-        let row = JobRow::new(status(1, JobState::Waiting));
+        let row = JobRow::new(job_status(1, JobState::Waiting));
         assert_eq!((row.bytes_text(), row.files_text()), (String::new(), String::new()));
     }
 
@@ -430,7 +413,7 @@ mod test_job_row {
         assert_eq!(row.files_text(), "9 verified  2 skipped  90 files left");
         failing.progress.files_failed = 2;
         assert_eq!(JobRow::new(failing).state_text(), "Copying, 2 files failed");
-        let mut waiting = status(5, JobState::Waiting);
+        let mut waiting = job_status(5, JobState::Waiting);
         waiting.wait = Some(WaitReason::Job(JobId(4)));
         assert_eq!(JobRow::new(waiting).state_text(), "Awaiting job 4");
     }
@@ -455,10 +438,10 @@ mod test_job_row {
     fn rows_follow_the_queue_and_keep_their_history() {
         let start = Instant::now();
         let mut rows = Vec::new();
-        update_rows(&mut rows, vec![running(0), status(2, JobState::Waiting)], start);
+        update_rows(&mut rows, vec![running(0), job_status(2, JobState::Waiting)], start);
         update_rows(
             &mut rows,
-            vec![status(3, JobState::Waiting), running(10)],
+            vec![job_status(3, JobState::Waiting), running(10)],
             start + seconds(1),
         );
         assert_eq!(rows.iter().map(JobRow::id).collect::<Vec<_>>(), [JobId(3), JobId(1)]);
