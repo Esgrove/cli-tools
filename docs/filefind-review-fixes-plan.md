@@ -670,7 +670,7 @@ and the tools stop queuing their changes, both without a message.
   and a rule that is a bare name, which still matches at any depth.
   Fix: a rule that starts with a separator matches only from the start of the path.
 
-- [ ] **7.4** `filefind-cli: open the browser only when the config allows it` (P3, traced)
+- [x] **7.4** `filefind-cli: open the browser only when the config allows it` (P3, traced)
 
   `[web] open_browser` (`config.rs`, lines 170 to 172) is parsed and never read,
   and it is missing from `filefind.toml` and from the web options in `crates/filefind-common/AGENTS.md`,

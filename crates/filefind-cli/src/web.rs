@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use cli_tools_common::{open_url, print_cyan, print_green, print_yellow};
-use filefind_common::config::UserConfig;
+use filefind_common::config::{UserConfig, WebConfig};
 use filefind_common::{
     CONFIG_PATH_ENV, DATABASE_PATH_ENV, IPC_QUERY_TIMEOUT, IndexScope, IpcClient, database_identity,
 };
@@ -49,6 +49,7 @@ pub fn run_web(user_config: &UserConfig, database_path: PathBuf, args: &WebLaunc
         options.allow_mutations = false;
     }
 
+    let open_browser = opens_browser(&user_config.web, args);
     let daemon_is_live = is_live_daemon_reachable();
     let expected_database_id = database_identity(&database_path);
 
@@ -64,9 +65,7 @@ pub fn run_web(user_config: &UserConfig, database_path: PathBuf, args: &WebLaunc
         ) {
             ReuseDecision::ReuseExisting(_) => {
                 print_green!("Filefind web dashboard is already running at {url}");
-                if !args.no_open
-                    && let Err(error) = open_url(&url)
-                {
+                if open_browser && let Err(error) = open_url(&url) {
                     print_yellow!("Could not open browser automatically: {error}");
                 }
                 return Ok(());
@@ -81,7 +80,6 @@ pub fn run_web(user_config: &UserConfig, database_path: PathBuf, args: &WebLaunc
         IndexScope::from_daemon_config(&user_config.daemon),
         daemon_is_live,
     )?;
-    let no_open = args.no_open;
     let read_only = !options.allow_mutations;
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -100,7 +98,7 @@ pub fn run_web(user_config: &UserConfig, database_path: PathBuf, args: &WebLaunc
                     print_cyan!("Read-only mode active: file move and trash endpoints are disabled");
                 }
                 print_cyan!("Press Ctrl+C to stop");
-                if !no_open && let Err(error) = open_url(url) {
+                if open_browser && let Err(error) = open_url(url) {
                     print_yellow!("Could not open browser automatically: {error}");
                 }
             },
@@ -108,6 +106,11 @@ pub fn run_web(user_config: &UserConfig, database_path: PathBuf, args: &WebLaunc
         )
         .await
     })
+}
+
+/// Return whether the launch opens the dashboard in the browser, which both the config and the arguments can turn off.
+const fn opens_browser(config: &WebConfig, args: &WebLaunchArgs) -> bool {
+    config.open_browser && !args.no_open
 }
 
 /// Return whether a live `filefindd` daemon is reachable via IPC for this CLI invocation.
@@ -147,4 +150,31 @@ fn build_data_source(
 
     let offline = InProcessSource::open_offline_with_scope(database_path, scope)?;
     Ok((WebDataSource::InProcess(offline), "offline database mode"))
+}
+
+#[cfg(test)]
+mod test_launch_plan {
+    use super::*;
+
+    #[test]
+    fn browser_opens_only_when_the_config_and_the_arguments_allow_it() {
+        for (open_browser, no_open, expected) in [
+            (true, false, true),
+            (true, true, false),
+            (false, false, false),
+            (false, true, false),
+        ] {
+            let config = WebConfig {
+                open_browser,
+                ..WebConfig::default()
+            };
+            let args = WebLaunchArgs {
+                host: None,
+                port: None,
+                no_open,
+                read_only: false,
+            };
+            assert_eq!(opens_browser(&config, &args), expected, "{open_browser} {no_open}");
+        }
+    }
 }

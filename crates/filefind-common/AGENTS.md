@@ -180,6 +180,8 @@ Remember to update the example config file when adding new config options.
 - `enabled` - Start the embedded web dashboard automatically inside `filefindd` (false by default)
 - `host` - Bind address for the HTTP server ("127.0.0.1" by default)
 - `port` - TCP port for the web dashboard (7878 by default)
+- `open_browser` - Open the browser when `filefind web` starts (true by default)
+- `page_size` - Results per page in the web search, 1 to 500 (100 by default)
 - `allow_mutations` - Allow file move and trash actions from the web UI (true by default)
 
 ## Index updates from other tools

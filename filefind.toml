@@ -114,5 +114,11 @@ exclude_patterns = ["*.tmp", "~$*", "Thumbs.db", "*.parts"]
 # TCP port for the local web dashboard.
 # port = 7878
 
+# Open the dashboard in the default browser when `filefind web` starts (`--no-open` skips it for one run).
+# open_browser = true
+
+# Number of results per page in the web search, from 1 to 500.
+# page_size = 100
+
 # Allow file move and trash actions from the web UI (set to false or pass `--read-only` to disable).
 # allow_mutations = true
